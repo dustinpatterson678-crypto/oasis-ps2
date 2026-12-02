@@ -27,6 +27,9 @@ bool read(std::uint32_t sector, std::uint32_t count, void *out);
 bool ready(std::uint32_t sector, std::uint32_t count);
 std::optional<Entry> find(const std::string &path);  // layer 0's file system first, as cdvdman's sceCdSearchFile
 std::optional<Entry> find(const std::string &path, int layer);  // sceCdLayerSearchFile: layer 1's entry when it has one
+// (ours, 2026-12-01) THE MODS FOLDER: every file under <dir>/<disc path> is served in place of the disc's file of that path (the disc
+// itself is never written; without the folder nothing changes). Called by boot() with <game dir>/mods; mounted again after a disc swap.
+void mount_overlay(const std::string &dir);
 std::uint32_t layer1_start();
 std::uint64_t sector_count();
 

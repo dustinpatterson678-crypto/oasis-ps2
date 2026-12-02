@@ -262,18 +262,24 @@ bool simple(Cpu &c, const Insn &i) {
     case CLt: fpu_compare(c, fp::key(c.f[i.fs()]) < fp::key(c.f[i.ft()])); break;
     case CLe: fpu_compare(c, fp::key(c.f[i.fs()]) <= fp::key(c.f[i.ft()])); break;
 
+    // (ours, 2026-11-30) as recomp/codegen.cpp: a parked VU0 program runs on in slices at every EE<->VU0 move
     case Qmfc2:
-        if (i.word & 1u) vu0_wait(c);
+        vu0_wait(c);
         if (rt) c.r[rt] = v.vf[i.fs()];
         break;
     case Qmtc2:
         if (i.word & 1u) vu0_wait(c);
         if (i.fs()) v.vf[i.fs()] = c.r[rt];
+        vu0_wait(c);
         break;
-    case Cfc2: set_w(c, rt, i.fs() < 16 ? v.vi[i.fs()] : cfc2(c, i.fs())); break;
+    case Cfc2:
+        vu0_wait(c);
+        set_w(c, rt, i.fs() < 16 ? v.vi[i.fs()] : cfc2(c, i.fs()));
+        break;
     case Ctc2:
         if (i.fs() < 16) vu::set_vi(v, i.fs(), w(c, rt));
         else ctc2(c, i.fs(), w(c, rt));
+        vu0_wait(c);
         break;
     case Vaddbc: vu::addbc(v, i.dest(), i.fd(), i.fs(), v.vf[i.ft()].w[i.bc()]); break;
     case Vsubbc: vu::subbc(v, i.dest(), i.fd(), i.fs(), v.vf[i.ft()].w[i.bc()]); break;

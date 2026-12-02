@@ -5,12 +5,14 @@
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 #include "dispatch_cache.hpp"
+#include "ps2/hooks.hpp"  // (ours) host hooks at function entries
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <unordered_map>
 #include <string>
@@ -371,6 +373,7 @@ void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
     const UnitInfo *u = unit_for(pc);
     const std::uint16_t id = u ? u->entries[(pc - u->base) >> 2] : 0;
     if (!id) {
+        bool asked_again = false;
         for (bool translated = false;; translated = true) {
             if (const Instance *m = instance_for(pc, true)) {
                 const std::uint32_t base = m->base;
@@ -385,7 +388,23 @@ void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
                 [[clang::musttail]] return mu->function(c, entry, depth);
             }
             // Code the build does not have: translate it now, while the game waits, and look again (ee_live.cpp, docs/ee-live.md).
-            if (translated || !ee::live::translate_missing(pc)) break;
+            if (translated) break;
+            if (!ee::live::translate_missing(pc)) {
+                // (ours, 2026-11-30) its translation is being built in the background: the interpreter runs it meanwhile, the game never
+                // freezes for a compile (ee_live.hpp, interpret_meanwhile)
+                if (ee::live::interpret_meanwhile(pc)) [[clang::musttail]] return interpret_from(c, pc, depth);
+                // (ours, 2026-11-30 overnight) Both said no in one case that is not a real miss: a background build finished between the
+                // two questions. translate_missing saw it under way (so "the interpreter answers"); interpret_meanwhile then took it in
+                // (take_finished), it did not serve this pc, and nothing covered pc any more. The game stopped there ("missing code at
+                // 0x0058DF58" with an empty cache, 13:2x; the FFX port when a module was swapped mid-build). Ask the translator once
+                // more: now nothing is under way for pc, so it translates it (the game waits) or says why it can't.
+                if (!asked_again) {
+                    asked_again = true;
+                    if (ee::live::translate_missing(pc)) continue;
+                    if (ee::live::interpret_meanwhile(pc)) [[clang::musttail]] return interpret_from(c, pc, depth);
+                }
+                break;
+            }
         }
         record_miss(pc);
         char reason[64];
@@ -430,6 +449,114 @@ void breakpoint(Cpu &c, std::uint32_t pc) {
 
 void trap(Cpu &c, std::uint32_t pc) {
     std::fprintf(stderr, "[ee] trap at 0x%08X (ra 0x%08X)\n", pc, c.r[31].w[0]);
+}
+
+// ---- (ours, 2026-11-30) host hooks at function entries and calls of game functions from the host (ps2/hooks.hpp)
+namespace hooks {
+namespace {
+struct Entry {
+    Mode mode;
+    Callback callback;
+};
+std::mutex g_mutex;
+std::unordered_map<std::uint32_t, Entry> g_hooks;
+thread_local std::uint32_t g_skip = 0;   // the hooked function the next hook_entry lets run as the game's own (Original)
+thread_local std::uint32_t g_depth = 0;  // the call depth of the hook now running, for call_guest
+}  // namespace
+
+void on(std::uint32_t entry, Mode mode, Callback callback) {
+    if (!ee::live::hook_listed(entry))
+        std::fprintf(stderr, "[hooks] 0x%08X is not in the game folder's hooks.txt: the translated code has no hook there, the callback will not run\n", entry);
+    std::lock_guard lock(g_mutex);
+    g_hooks[entry] = {mode, std::move(callback)};
+}
+
+void off(std::uint32_t entry) {
+    std::lock_guard lock(g_mutex);
+    g_hooks.erase(entry);
+}
+
+bool listed(std::uint32_t entry) { return ee::live::hook_listed(entry); }
+
+void Original::operator()() {
+    if (ran_) return;
+    ran_ = true;
+    const std::uint32_t ra = c_.r[31].w[0];
+    g_skip = pc_;  // the hook_entry at pc_ lets the game's own code run once
+    call(c_, pc_, depth_ + 1u);
+    g_skip = 0;
+    if (c_.pc != ra && !(c_.pc & kUnwind)) std::fprintf(stderr, "[hooks] 0x%08X did not return to its caller (pc 0x%08X, ra 0x%08X)\n", pc_, c_.pc, ra);
+}
+
+bool run_hook(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
+    Entry e;
+    {
+        std::lock_guard lock(g_mutex);
+        const auto it = g_hooks.find(pc);
+        if (it == g_hooks.end()) {
+            // PS2_HOOK_TEST=<hex address> (a test aid): the first 5 calls of that listed entry are logged, so a test can see the hook
+            // fire without any host callback (nothing else changes)
+            static const std::uint32_t test = static_cast<std::uint32_t>(std::strtoul(os::env("PS2_HOOK_TEST").c_str(), nullptr, 16));
+            static int shown = 0;
+            if (test && pc == test && shown < 5) {
+                ++shown;
+                std::fprintf(stderr, "[hooks] test: 0x%08X entered (a0 %08X ra %08X), call %d\n", pc, c.r[4].w[0], c.r[31].w[0], shown);
+            }
+            return false;
+        }
+        e = it->second;
+    }
+    const std::uint32_t ra = c.r[31].w[0];
+    const std::uint32_t outer = g_depth;
+    g_depth = depth;
+    Original original(c, pc, depth);
+    bool handled = true;
+    switch (e.mode) {
+    case Mode::before:
+        e.callback(c, original);
+        handled = original.ran();  // a before-callback that ran the original itself: do not run it twice
+        break;
+    case Mode::after:
+        original();
+        e.callback(c, original);
+        break;
+    case Mode::replace:
+        e.callback(c, original);
+        break;
+    }
+    g_depth = outer;
+    if (!handled) return false;
+    if (!(c.pc & kUnwind)) c.pc = ra;  // back to the caller, as the function's own "jr ra" would
+    return true;
+}
+
+std::uint32_t call_guest(Cpu &c, std::uint32_t function, std::initializer_list<std::uint32_t> args) {
+    Reg128 saved[32];
+    std::copy(std::begin(c.r), std::end(c.r), saved);
+    const std::uint32_t saved_pc = c.pc;
+    std::uint32_t reg = 4;
+    for (const std::uint32_t a : args) {
+        if (reg > 7) break;
+        c.r[reg++].sd[0] = static_cast<std::int32_t>(a);
+    }
+    c.r[31].sd[0] = static_cast<std::int32_t>(kHandlerReturn);  // its "jr ra" ends here (dispatch returns at kHandlerReturn)
+    call(c, function, g_depth + 1u);
+    const std::uint32_t v0 = c.r[2].w[0];
+    const bool unwinding = (c.pc & kUnwind) != 0;
+    if (!unwinding && c.pc != kHandlerReturn)
+        std::fprintf(stderr, "[hooks] call_guest 0x%08X ended at pc 0x%08X instead of returning\n", function, c.pc);
+    std::copy(std::begin(saved), std::end(saved), c.r);
+    if (!unwinding) c.pc = saved_pc;
+    return v0;
+}
+}  // namespace hooks
+
+bool hook_entry(Cpu &c, std::uint32_t pc, std::uint32_t depth) {
+    if (hooks::g_skip == pc) {
+        hooks::g_skip = 0;
+        return false;
+    }
+    return hooks::run_hook(c, pc, depth);
 }
 
 }

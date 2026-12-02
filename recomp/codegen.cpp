@@ -247,6 +247,8 @@ private:
                 out_ << label(a) << ":\n";
             }
             if (options_.probes.count(a)) line(std::format("probe(c, {});", pc(a)));
+            // (ours, 2026-11-30) a host hook at this function entry (CodegenOptions::hooks): true = the host did the work, c.pc is the return
+            if (options_.hooks.count(a)) line(std::format("if (hook_entry(c, {}, depth)) [[unlikely]] return;", pc(a)));
             const Insn i = at(a);
             const Flow fl = flow(i.op);
             if (fl == Flow::None) {
@@ -545,10 +547,10 @@ private:
         const std::uint32_t x = i.rt() == 0 ? i.rs() : i.rs() == 0 ? i.rt() : 0u;
         const std::uint32_t t = i.branch_target(), a = i.pc;
         if (x == 0 || t >= a || !in_unit(t) || !have_label(t)) return 0;
-        if (options_.probes.count(a) || options_.toggles.count(a) || options_.probes.count(a + 4) || options_.toggles.count(a + 4)) return 0;
+        if (options_.probes.count(a) || options_.toggles.count(a) || options_.probes.count(a + 4) || options_.toggles.count(a + 4) || options_.hooks.count(a) || options_.hooks.count(a + 4)) return 0;
         int counts = 0;
         for (std::uint32_t p = t; p < a; p += 4) {
-            if (!p_.is_code(p) || (p != t && labels_.count(p)) || options_.probes.count(p) || options_.toggles.count(p)) return 0;
+            if (!p_.is_code(p) || (p != t && labels_.count(p)) || options_.probes.count(p) || options_.toggles.count(p) || options_.hooks.count(p)) return 0;
             const Insn s = at(p);
             if (s.word == 0u) continue;
             if ((s.op != Addiu && s.op != Addi) || s.rs() != x || s.rt() != x || s.simm() != -1) return 0;
@@ -653,7 +655,7 @@ private:
     bool vu0_flags_unseen(const Insn &i) {
         if (vu0_old_ || vu0_flag_effect(i) != Vu0Flags::Sets) return false;
         return vu0_flags_dead(i.pc, [&](std::uint32_t a, Insn &next) {
-            if (!in_unit(a) || !p_.is_code(a) || labels_.count(a) || options_.probes.count(a) || options_.toggles.count(a)) return false;
+            if (!in_unit(a) || !p_.is_code(a) || labels_.count(a) || options_.probes.count(a) || options_.toggles.count(a) || options_.hooks.count(a)) return false;
             next = at(a);
             return flow(next.op) == Flow::None;
         });
@@ -944,21 +946,27 @@ private:
         case CLt: line(std::format("fpu_compare(c, fp::key({}) < fp::key({}));", f(i.fs()), f(i.ft()))); break;
         case CLe: line(std::format("fpu_compare(c, fp::key({}) <= fp::key({}));", f(i.fs()), f(i.ft()))); break;
 
+        // (ours, 2026-11-30) Every move between the EE and VU0 calls vu0_wait: a VU0 microprogram that waits for the EE (it never ends on
+        // its own) is parked and runs on in slices at these moves, as it runs alongside the EE on a PS2 (runtime vu_micro.cpp, park).
+        // Reads let it run first, writes after. vu0_wait returns at once when no program is parked.
         case Qmfc2:
-            if (i.word & 1u) line("vu0_wait(c);");
+            line("vu0_wait(c);");
             if (rt) line(std::format("{} = {};", reg(rt), vf(i.fs())));
             break;
         case Qmtc2:
             if (i.word & 1u) line("vu0_wait(c);");
             if (i.fs()) line(std::format("{} = {};", vf(i.fs()), reg(rt)));
+            line("vu0_wait(c);");
             break;
         case Cfc2:
+            line("vu0_wait(c);");
             if (i.fs() < 16) set_w(rt, vi(i.fs()));
             else set_w(rt, std::format("cfc2(c, {}u)", i.fs()));
             break;
         case Ctc2:
             if (i.fs() < 16) line(std::format("vu::set_vi(c.vu0, {}u, {});", i.fs(), w(rt)));
             else line(std::format("ctc2(c, {}u, {});", i.fs(), w(rt)));
+            line("vu0_wait(c);");
             break;
         case Vaddbc: vecbc("addbc", i, bcv(i)); break;
         case Vsubbc: vecbc("subbc", i, bcv(i)); break;
@@ -1153,10 +1161,22 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     // regrouped under a new name, a smaller image) would still be built.
     std::set<std::string> kept;
     for (const std::string &name : unit_names) kept.insert(name + ".cpp");
-    static const std::regex unit_file("(m_.*_)?unit_[0-9A-F]{4}\\.cpp");
+    // (ours, 2026-11-30 overnight) the pattern "(m_.*_)?unit_XXXX.cpp" checked by hand, not by a function-local static std::regex: that
+    // object is destroyed at program exit while a live-compiler thread can still be in here, and the next regex_match jumped to 0x80
+    // (crash of ps2run-test-r3d.exe at exit, thread "live compiler (EE code)", D:\ratchet-port\cmp\r3d-off.log). Same files matched.
+    const auto unit_file = [](const std::string &f) {
+        constexpr std::string_view tail = ".cpp";
+        if (f.size() < 13 || f.compare(f.size() - tail.size(), tail.size(), tail) != 0) return false;   // "unit_XXXX.cpp" is 13
+        const std::size_t at = f.size() - 13;                                                          // where "unit_" must start
+        if (f.compare(at, 5, "unit_") != 0) return false;
+        for (std::size_t i = at + 5; i < at + 9; ++i)
+            if (!((f[i] >= '0' && f[i] <= '9') || (f[i] >= 'A' && f[i] <= 'F'))) return false;
+        if (at == 0) return true;                                        // "unit_XXXX.cpp"
+        return f.compare(0, 2, "m_") == 0 && at >= 3 && f[at - 1] == '_'; // "m_<anything>_unit_XXXX.cpp"
+    };
     for (const auto &entry : fs::directory_iterator(ps2::os::path(options.output))) {
         const std::string file = entry.path().filename().string();
-        if (std::regex_match(file, unit_file) && !kept.contains(file)) fs::remove(entry.path());
+        if (unit_file(file) && !kept.contains(file)) fs::remove(entry.path());
     }
     if (!options.quiet) std::printf("%zu units written to %s\n", written, options.output.c_str());
 }

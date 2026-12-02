@@ -319,5 +319,42 @@ void write_profile(const char *path) {
     shown = 0;
     for (const auto &[name, hits] : sorted(inclusive))
         if (shown++ < 60) std::fprintf(f, "%5.1f%% %7llu  %s\n", percent(hits), static_cast<unsigned long long>(hits), name.c_str());
+    // (ours, 2026-11-30 overnight) the hottest single addresses of ps2run.exe, as offsets from the image start (add the preferred base
+    // 0x140000000 for llvm-objdump --start-address): where inside a big function the time goes (the compiled VU0 main program).
+    std::map<std::uintptr_t, std::uint64_t> at;
+    for (std::size_t i = 0; i < total; ++i)
+        if (g_samples[i].pc >= begin && g_samples[i].pc < end) ++at[g_samples[i].pc - begin];
+    std::vector<std::pair<std::uintptr_t, std::uint64_t>> hot(at.begin(), at.end());
+    std::sort(hot.begin(), hot.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(f, "\n# hottest addresses (offset in ps2run.exe, samples, function)\n");
+    for (std::size_t i = 0; i < hot.size() && i < 150; ++i)
+        std::fprintf(f, "0x%llX %llu %s\n", static_cast<unsigned long long>(hot[i].first), static_cast<unsigned long long>(hot[i].second),
+                     describe(hot[i].first + begin, begin, end, symbols, names).c_str());
+    // (ours, 2026-11-30 overnight) samples in other modules (the translated game code's DLLs: their unit functions are not exported, so
+    // the lists above only name the nearest export): per module file and offset from its load address. llvm-nm the DLL (its symbols
+    // are at 0x180000000 + offset) to name the unit gen::m_<image>_unit_NNNN; per unit with tools in D:\ratchet-port (prof-units).
+    std::map<std::pair<std::string, std::uintptr_t>, std::uint64_t> outside_at;
+    std::unordered_map<std::uintptr_t, std::string> module_names;
+    for (std::size_t i = 0; i < total; ++i) {
+        const std::uintptr_t pc = g_samples[i].pc;
+        if (!pc || (pc >= begin && pc < end)) continue;
+        HMODULE mod = nullptr;
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(pc), &mod) || !mod)
+            continue;
+        const auto base = reinterpret_cast<std::uintptr_t>(mod);
+        auto it = module_names.find(base);
+        if (it == module_names.end()) {
+            char path[MAX_PATH] = {};
+            GetModuleFileNameA(mod, path, MAX_PATH);
+            const char *slash = std::strrchr(path, '\\');
+            it = module_names.emplace(base, slash ? slash + 1 : path).first;
+        }
+        ++outside_at[{it->second, pc - base}];
+    }
+    std::vector<std::pair<std::pair<std::string, std::uintptr_t>, std::uint64_t>> hot_out(outside_at.begin(), outside_at.end());
+    std::sort(hot_out.begin(), hot_out.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    std::fprintf(f, "\n# every sample outside ps2run.exe (module, offset from its load address, samples)\n");
+    for (const auto &[where, hits] : hot_out)
+        std::fprintf(f, "OUT %s 0x%llX %llu\n", where.first.c_str(), static_cast<unsigned long long>(where.second), static_cast<unsigned long long>(hits));
     std::fclose(f);
 }

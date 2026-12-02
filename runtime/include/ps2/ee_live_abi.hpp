@@ -25,6 +25,7 @@ namespace ps2 {
     X(void, trap, (Cpu &c, std::uint32_t pc), (c, pc))                                                                         \
     X(void, stop, (Cpu &c, std::uint32_t pc, const char *what), (c, pc, what))                                                 \
     X(void, probe, (Cpu &c, std::uint32_t pc), (c, pc))                                                                        \
+    X(bool, hook_entry, (Cpu &c, std::uint32_t pc, std::uint32_t depth), (c, pc, depth))                                       \
     X(std::uint32_t, mfc0, (Cpu &c, std::uint32_t reg, std::uint32_t sel), (c, reg, sel))                                      \
     X(void, mtc0, (Cpu &c, std::uint32_t reg, std::uint32_t value), (c, reg, value))                                           \
     X(void, set_interrupts, (Cpu &c, bool enabled), (c, enabled))                                                              \

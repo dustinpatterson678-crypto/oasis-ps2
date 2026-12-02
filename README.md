@@ -1,3 +1,49 @@
+# THE OASiS edition of ps2-native-recomp
+
+This is a fork of [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) by exoteric33 (MIT), which builds on
+[ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp) by Samir Nuri (MIT). It adds the fixes and features we made
+while turning our own PS2 discs into PC games. Everything below this section is the original project's README.
+
+## You must supply your own disc
+This repository holds **no game**: no disc files, textures, sounds, movies, BIOS or game code. Without a disc image
+that you made from your own copy of the game, nothing gets built and nothing runs. The app reads your disc image and
+builds the game on your PC. Never ask for or share disc images.
+
+## Easy setup (no programming needed)
+1. Download this repository: green **Code** button → **Download ZIP**, then extract it into a folder.
+2. Double-click **Start.cmd**. The app opens and downloads its own build tools. Nothing gets installed on your PC.
+3. Click to choose **your own disc image** (.iso), press **Build**, then **Play**. You get a desktop shortcut.
+
+## What we added (on top of the original)
+- **Speed and stability:**
+  - vector-unit (VU1) programs hand over to each other while staying compiled (checked against the exact path)
+  - fixes for battle-start stutter and start-up freezes found in Final Fantasy X
+  - a high-resolution frame timer for even frame pacing
+- **Kingdom Hearts:** the long white screen at start is fixed.
+- **NVIDIA Reflex** (RTX cards), measured in Ratchet: Deadlocked at 4x: game input to present 20.9 ms → about 11 ms.
+- **"Reignited" graphics (early, off by default):**
+  - real 3D lighting on the game's own 3D scene, with ray-traced shadows and reflections (DX12)
+  - turning them off gives the original picture exactly
+
+## Games we have worked on
+| Game | Page | State |
+|---|---|---|
+| Final Fantasy X (USA) | [oasis-spira](https://github.com/dustinpatterson678-crypto/oasis-spira) | playable, known bugs listed there |
+| Kingdom Hearts (USA) | [oasis-destiny](https://github.com/dustinpatterson678-crypto/oasis-destiny) | playable, known bugs listed there |
+
+More games come when they play without lag or bugs.
+
+## Modding
+- **Replacing files:** put a file in `games\<name>\mods\<path on the disc>` and the game reads it instead of the disc's
+  file. Your disc image is never changed.
+- **Code:** the game hooks live in `runtime/include/ps2/hooks.hpp`, and the graphics passes in `runtime/src/gs/gpu/`
+  (`reignited.*`, `r3d.*`). A documented modding API is being written.
+
+## Status
+Early, and changing often. Report bugs in Issues: the game, the place in it, and what you saw.
+
+---
+
 # ps2-native-recomp
 
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's

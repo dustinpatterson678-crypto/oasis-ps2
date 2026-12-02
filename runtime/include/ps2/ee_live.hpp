@@ -29,12 +29,21 @@ bool active();
 // looks again); false when that is not possible (nothing is changed; the reason is in the log).
 bool translate_missing(std::uint32_t pc);
 
+// (ours, 2026-11-30) After translate_missing said no: true when pc should run in the interpreter (interp.cpp) meanwhile, because a
+// translation of the memory around it is being built in the background (or failed, and the interpreter is the way through it). The game
+// never waits for a compile then: Deadlocked froze 8-9 s twice in his play (his 10:32 log: "translating it now, the game waits" and then
+// "55 functions of the program ... 6.3 s"), a weaker PC freezes longer. PS2_EE_LIVE_WAIT=1 brings the old waiting back.
+bool interpret_meanwhile(std::uint32_t pc);
+
 // Called by the emulation thread at every frame boundary (the vertical blank), after the frame's own work. It watches the code windows
 // (a few memory areas the game fills with different code as it goes); when the content of one has stopped changing and nothing
 // translated serves it, it starts translating that window on a thread of its own, so that the pause of translate_missing shrinks to
 // the rest of the work or disappears. It also takes finished libraries into use, here, on the emulation thread: the game never sees
 // a library arrive at any other place. It changes nothing the game can notice (docs/gvz.md).
 void frame_tick();
+
+// (ours, 2026-11-30) True when pc is in <game dir>\hooks.txt (the translated code calls hook_entry there; ps2/hooks.hpp).
+bool hook_listed(std::uint32_t pc);
 
 }  // namespace ps2::ee::live
 

@@ -4,7 +4,9 @@
 #include "fpu.hpp"
 #include "vu.hpp"
 
-#if defined(__SSE4_1__)
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__SSE4_1__)
 #include <smmintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
@@ -38,6 +40,10 @@ bool stopped();
 // already back as they were at the start; the whole program runs in the interpreter).
 std::uint64_t vu0_key(std::uint32_t entry);
 void vu0_restart(std::uint32_t entry);
+// (ours, 2026-11-30) A parked VU0 program resumes COMPILED at its wait head (vurecomp_gen.cpp wait_back): the pc it should start at, or
+// 0xFFFFFFFF for a plain start (taken once); vu0_resume_refused: that pc is no wait head of the function, it did nothing.
+std::uint32_t vu0_take_resume();
+void vu0_resume_refused();
 
 using ProgramFn = void (*)(Vu0Regs &r, std::uint8_t *mem);
 
@@ -821,6 +827,140 @@ PS2_VU_INLINE v4u vmin(v4u a, v4u b) {
     return (a & le) | (b & ~le);
 }
 PS2_VU_INLINE v4u vabs(v4u a) { return a & 0x7FFFFFFFu; }
+
+// (ours, 2026-11-30 overnight) EXACT PS2 ARITHMETIC ON FOUR LANES AT ONCE: the same bits as fp::add / fp::sub / fp::mul (fpu.hpp) on
+// every input, for the compiled VU0 programs (vurecomp_gen.cpp, exact mode), which did each lane with the scalar integer emulation
+// (Deadlocked's waiting VU0 main program: 27 % of a gameplay frame, prof13.txt).
+// THEY ONLY HOLD INSIDE AN exact::RzScope (round toward zero, flush to zero, denormals are zero), which every compiled VU0 function
+// opens at its start (vurecomp_gen.cpp); calls out that use doubles (div, sqrt, rsqrt, the interpreter) run in the caller's mode again
+// (exact::rn_*). Why the host's float unit then gives the PS2's bits:
+//  - fp::mul truncates the exact product of the mantissas: IEEE multiplication rounded toward zero. Denormal inputs are signed zeros
+//    on both (fp::flush / DAZ), a result below 2^-126 is a signed zero on both (FTZ; rounding toward zero can't lift a tiny result
+//    over 2^-126).
+//  - fp::add keeps ONE guard bit of the smaller operand (its mantissa shifted down to the larger one's, bits below that dropped
+//    first), then truncates. With the smaller operand's dropped bits cleared beforehand, the sum is exact in 25 bits, so IEEE
+//    addition rounded toward zero gives the same bits, cancellation included (x + -x is +0 on both; +0 + -0 is +0, -0 + -0 is -0).
+//  - the PS2 has no infinity: an input with exponent 255 is an ordinary number, and a result past the largest float is 0x7FFFFFFF or
+//    has exponent 255, where the host gives 0x7F7FFFFF (rounding toward zero saturates). Such lanes send the whole operation to the
+//    scalar code; the test for it is off the dependency chain (a predicted branch), so an operation costs about one float
+//    instruction of latency, plus the operand cut for an add.
+// Two slower versions came first, both exact: MXCSR set around every instruction (VU0 21.5 -> 27.4 ms a frame: each MXCSR write stalls
+// the float pipeline), and the operations in double precision with an integer cut back to float (21.5 -> 20.4: the long chain of
+// integer steps per instruction is the cost, the VU programs being one long dependent chain).
+// Checked against fp:: on special values and billions of random pairs: tests/vu_exact_check.cpp.
+#if defined(__AVX2__)
+namespace exact {
+inline constexpr unsigned kRzCsr = 0x1F80u | 0x6000u | 0x8000u | 0x0040u;  // exceptions masked, round toward zero, FTZ, DAZ
+inline constinit thread_local unsigned g_outer_csr = 0x1F80u;              // the mode the RZ scope found (the caller's)
+struct RzScope {
+    unsigned old, outer;
+    PS2_VU_INLINE RzScope() : outer(g_outer_csr) {
+        asm volatile("vstmxcsr %0\n\tvldmxcsr %1" : "=m"(old) : "m"(kRzCsr) : "memory");
+        g_outer_csr = old;
+    }
+    PS2_VU_INLINE ~RzScope() {
+        g_outer_csr = outer;
+        asm volatile("vldmxcsr %0" : : "m"(old) : "memory");
+    }
+    RzScope(const RzScope &) = delete;
+    RzScope &operator=(const RzScope &) = delete;
+};
+// back to the caller's mode for one call made from inside an RzScope
+struct RnScope {
+    unsigned old;
+    PS2_VU_INLINE RnScope() {
+        const unsigned outer = g_outer_csr;
+        asm volatile("vstmxcsr %0\n\tvldmxcsr %1" : "=m"(old) : "m"(outer) : "memory");
+    }
+    PS2_VU_INLINE ~RnScope() { asm volatile("vldmxcsr %0" : : "m"(old) : "memory"); }
+    RnScope(const RnScope &) = delete;
+    RnScope &operator=(const RnScope &) = delete;
+};
+PS2_VU_INLINE __m128 hmul(__m128 a, __m128 b) {
+    __m128 r;
+    asm volatile("vmulps %2, %1, %0" : "=x"(r) : "x"(a), "x"(b));
+    return r;
+}
+PS2_VU_INLINE __m128 hadd(__m128 a, __m128 b) {
+    __m128 r;
+    asm volatile("vaddps %2, %1, %0" : "=x"(r) : "x"(a), "x"(b));
+    return r;
+}
+PS2_VU_INLINE __m128i exp255(__m128i x) {
+    return _mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)), _mm_set1_epi32(0x7F800000));
+}
+PS2_VU_INLINE __m128i saturated(__m128i r) {
+    return _mm_cmpeq_epi32(_mm_and_si128(r, _mm_set1_epi32(0x7FFFFFFF)), _mm_set1_epi32(0x7F7FFFFF));
+}
+// the larger operand of an add, and the smaller one with the bits fp::add drops cleared. Denormals need no flush here: DAZ reads them as
+// signed zeros, and fp::add's zero rules (x + 0 = x, the sign of two zeros) are IEEE's in round toward zero.
+PS2_VU_INLINE void add_operands(__m128i a, __m128i b, __m128i &big, __m128i &cut) {
+    const __m128i abs = _mm_set1_epi32(0x7FFFFFFF);
+    const __m128i b_bigger = _mm_cmpgt_epi32(_mm_and_si128(b, abs), _mm_and_si128(a, abs));  // fp::add swaps only when |b| > |a|
+    big = _mm_blendv_epi8(a, b, b_bigger);
+    const __m128i small = _mm_blendv_epi8(b, a, b_bigger);
+    const __m128i diff = _mm_sub_epi32(_mm_srli_epi32(_mm_and_si128(big, abs), 23), _mm_srli_epi32(_mm_and_si128(small, abs), 23));
+    // diff - 1 mantissa bits dropped (none at diff 0 or 1); from diff 25 the whole smaller operand (implicit bit too) is gone
+    const __m128i drop = _mm_max_epi32(_mm_sub_epi32(diff, _mm_set1_epi32(1)), _mm_setzero_si128());
+    const __m128i keep = _mm_sllv_epi32(_mm_set1_epi32(-1), drop);  // a count of 32 or more gives 0
+    const __m128i gone = _mm_cmpgt_epi32(diff, _mm_set1_epi32(24));
+    const __m128i sign = _mm_set1_epi32(static_cast<int>(0x80000000u));
+    cut = _mm_and_si128(small, _mm_or_si128(sign, _mm_andnot_si128(gone, keep)));
+}
+}  // namespace exact
+
+__attribute__((noinline, cold)) inline v4u vx_slow_mul(v4u a, v4u b) { return v4u{fp::mul(a[0], b[0]), fp::mul(a[1], b[1]), fp::mul(a[2], b[2]), fp::mul(a[3], b[3])}; }
+__attribute__((noinline, cold)) inline v4u vx_slow_add(v4u a, v4u b) { return v4u{fp::add(a[0], b[0]), fp::add(a[1], b[1]), fp::add(a[2], b[2]), fp::add(a[3], b[3])}; }
+
+PS2_VU_INLINE v4u vx_mul(v4u a, v4u b) {
+    const __m128i p = _mm_castps_si128(exact::hmul((__m128)a, (__m128)b));
+    const __m128i bad = _mm_or_si128(_mm_or_si128(exact::exp255((__m128i)a), exact::exp255((__m128i)b)), exact::saturated(p));
+    if (!_mm_testz_si128(bad, bad)) [[unlikely]] return vx_slow_mul(a, b);
+    return (v4u)p;
+}
+PS2_VU_INLINE v4u vx_add(v4u a, v4u b) {
+    __m128i big, cut;
+    exact::add_operands((__m128i)a, (__m128i)b, big, cut);
+    const __m128i s = _mm_castps_si128(exact::hadd(_mm_castsi128_ps(big), _mm_castsi128_ps(cut)));
+    const __m128i bad = _mm_or_si128(_mm_or_si128(exact::exp255((__m128i)a), exact::exp255((__m128i)b)), exact::saturated(s));
+    if (!_mm_testz_si128(bad, bad)) [[unlikely]] return vx_slow_add(a, b);
+    return (v4u)s;
+}
+PS2_VU_INLINE v4u vx_sub(v4u a, v4u b) { return vx_add(a, b ^ 0x80000000u); }
+PS2_VU_INLINE v4u vx_madd(v4u acc, v4u a, v4u b) { return vx_add(acc, vx_mul(a, b)); }
+PS2_VU_INLINE v4u vx_msub(v4u acc, v4u a, v4u b) { return vx_add(acc, vx_mul(a, b) ^ 0x80000000u); }
+
+// Calls from a compiled VU0 program (inside its RzScope) that use doubles, in the caller's mode. The operands pass through an empty asm
+// after the mode switch, so the compiler can't work out the (inlined) division before it; the result is stored to memory before the
+// switch back (memory clobber).
+namespace exact {
+PS2_VU_INLINE void rn_interpret(int unit, std::uint32_t pc) {
+    // A park request (pc | 0x1000, vu_micro.cpp interpret) only stores integers: no mode switch. The two MXCSR writes around it were
+    // 12 % of the VU0 main program's time in prof26.txt (an MXCSR write stalls the float pipeline), at ~37,000 parks a frame.
+    if (pc & 0x1000u) {
+        vu::interpret(unit, pc);
+        return;
+    }
+    RnScope g;
+    vu::interpret(unit, pc);
+}
+PS2_VU_INLINE void rn_div(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
+    RnScope g;
+    asm volatile("" : "+r"(s), "+r"(t));
+    vu::div(v, s, t);
+}
+PS2_VU_INLINE void rn_rsqrt(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
+    RnScope g;
+    asm volatile("" : "+r"(s), "+r"(t));
+    vu::rsqrt(v, s, t);
+}
+PS2_VU_INLINE void rn_sqrt(Vu0Regs &v, std::uint32_t t) {
+    RnScope g;
+    asm volatile("" : "+r"(t));
+    vu::sqrt(v, t);
+}
+}  // namespace exact
+#endif
 PS2_VU_INLINE v4u vftoi_generic(v4u x, int fraction) {
     const v4f f = (v4f)vfix(x) * static_cast<float>(1u << fraction);
     const v4i big = f >= 2147483648.0f;

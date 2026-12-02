@@ -301,7 +301,16 @@ double SoundPipe::choose_tempo(double now, double waiting_ms) {
     const double last = last_push_.load(std::memory_order_relaxed), s_min = 1.0 / config_.max_ratio;
     if (last >= 0.0 && now - last > kHeld) return 1.0;  // the game is held (a window dragged, a message box): what is left plays out at the plain speed
     double s = 1.0;
-    if (rate < kHealthy) s = rate + (level_ms_ - config_.target_ms) / 1000.0 / kTrimSeconds;
+    // (ours, 2026-11-30 overnight) The level aimed for is at least the reserve the gap guard below needs to leave the tempo at the
+    // game's own speed: the longest recent frame, plus the stretcher's lookahead, plus one device block (the same reserve frame() lets
+    // the emulation run ahead by). Aimed at a fixed 60 ms instead, Deadlocked at 4x (~45 fps, frames up to ~50 ms) kept the guard biting:
+    // the tempo swung between ~0.44 and 0.86 around its 0.79 mean (down to 0.20, 12 jumps over 0.1 in 77 s, push-t35.txt replay), which
+    // he heard as crackling below 60 fps.
+    const double reserve_ms = gap * 1000.0 + kFloorMs + device_block_ms_.load(std::memory_order_relaxed);
+    // Only while the game runs at 40 % of real time or more: deeper down (13 fps in the suite's arena dip) building the bigger reserve
+    // pushed the tempo under the x5 cap for 3.9 s instead of 0.5 (tests/stretch_test.cpp sim: 175 of 175 with this bound).
+    const double target_ms = rate >= 0.4 ? std::max(config_.target_ms, reserve_ms) : config_.target_ms;
+    if (rate < kHealthy) s = rate + (level_ms_ - target_ms) / 1000.0 / kTrimSeconds;
     // do not plan to use more than what is waiting lasts for until the longest recent frame is done
     if (gap > 0.0) s = std::min(s, std::max(0.0, waiting_ms - kFloorMs) / 1000.0 / gap);
     s = std::max(s_min, std::min(1.0, s));

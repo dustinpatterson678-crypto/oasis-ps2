@@ -1,3 +1,4 @@
+#include "ps2/lag.hpp"  // (ours) the lag debugger
 #include "kernel.hpp"
 
 #include "hw.hpp"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <memory>
@@ -77,6 +79,11 @@ std::uint64_t g_switch_count = 0;  // thread switches so far (statistics for Ref
 
 std::map<std::uint32_t, std::uint32_t> g_used;
 std::uint32_t g_kernel_top = kKernelBase;
+// (ours, 2026-11-30) The stack module start routines run on: modload's own thread stack on a real IOP, which lies outside the memory
+// games share out (see start_module). Made at every reset in the kernel area, so it is at the same place in a loaded state.
+std::uint32_t g_modload_stack = 0;
+bool g_modload_busy = false;
+constexpr std::uint32_t kModloadStackSize = 0x4000u;
 
 std::priority_queue<Event, std::vector<Event>, std::greater<Event>> g_events;
 std::uint64_t g_event_seq = 0;
@@ -467,9 +474,16 @@ std::uint32_t alloc(std::uint32_t size, int mode, std::uint32_t at) {
     }
     if (!chosen) {
         std::fprintf(stderr, "[iop] out of memory allocating 0x%X\n", size);
+        // (ours, 2026-11-30: which blocks fill the 2 MiB, to tell a real shortage from a leak or a wrong size; Deadlocked's 989snd)
+        static int listed = 0;
+        if (listed++ < 2)
+            for (const auto &[a, s] : g_used) std::fprintf(stderr, "[iop]   used 0x%06X size 0x%X\n", a, s);
         return 0;
     }
     g_used[chosen] = size;
+    // (ours, 2026-11-30) PS2_TRACE_IOPMEM: one line per allocation with the guest's ra, to see who fills IOP memory
+    static const bool trace_mem = std::getenv("PS2_TRACE_IOPMEM") != nullptr;
+    if (trace_mem) std::fprintf(stderr, "[iopmem] alloc 0x%06X size 0x%X mode %d ra 0x%08X thread %d\n", chosen, size, mode, g_cpu.r[31], g_current);
     return chosen;
 }
 
@@ -607,6 +621,8 @@ void boot() {
     install_cdvd();
     install_sif();
     install_io_stubs();
+    g_modload_stack = kernel_alloc(kModloadStackSize);
+    g_modload_busy = false;
 }
 
 }
@@ -648,6 +664,7 @@ void soft_reset() {
 std::uint64_t cycles() { return kernel::g_now; }
 
 void run(std::uint64_t ee_cycles) {
+    lag::Scope lag_scope(lag::kIop);
     using namespace kernel;
     const cost::Timer whole(cost::kIopRun);
     g_ee_remainder += ee_cycles;
@@ -871,12 +888,36 @@ bool start_module(int id, const std::string &args, std::function<void(int, int)>
     }
     set_ram32(argv_at + 4u * static_cast<std::uint32_t>(argv.size()), 0);
 
-    const int tid = create_thread(entry, 0x4000u, kDefaultModulePriority, gp, 0x02000000u, 0);
+    // (ours, 2026-11-30) The start routine runs on modload's stack (kernel area), as on a real IOP where it runs on modload's own thread:
+    // a stack taken from the memory the game shares out made Deadlocked's last module (astrm) find no room for it. Only when two start
+    // routines overlap (one waits while another module loads) does the second get a stack of its own from that memory, as before.
+    const bool shared = g_modload_stack && !g_modload_busy;
+    const int tid = create_thread(entry, shared ? 0x100u : 0x4000u, kDefaultModulePriority, gp, 0x02000000u, 0);
     Thread *t = thread(tid);
-    t->on_exit = [id, tid, argv_at, done]() {
+    if (shared) {
+        free(t->stack);
+        t->stack = g_modload_stack;
+        t->stack_size = kModloadStackSize;
+        g_modload_busy = true;
+    }
+    t->on_exit = [id, tid, argv_at, done, shared]() {
+        if (shared) g_modload_busy = false;
+        if (Thread *own = thread(tid); own && shared) own->stack = 0;  // not ours to free
         const std::uint32_t result = thread(tid)->context.r[2];
         if (done) done(id, static_cast<int>(result));
         free(argv_at);
+        // (ours, 2026-11-30) The thread that ran the start routine goes, and its 16 KiB stack with it. A real IOP runs a module's start
+        // routine on modload's own thread, so nothing of it stays behind; kept here, every module left 16 KiB in IOP memory. Ratchet:
+        // Deadlocked frees an exact 0x7F600 for its modules (it allocates the rest of IOP memory for its file buffer first), and with
+        // seven stacks left over (112 KiB) its sound driver 989snd.irx (0x26C00) found no room: no sound library, so the EE's 989snd
+        // RPCs never got their results and the game waited forever printing "989snd.c: Sif says RPC isn't busy, ...".
+        // The stack goes at once (the thread runs no more guest code; the next module load may come before any job runs), the dormant
+        // thread itself a moment later, when it is no longer the current one.
+        if (Thread *gone = thread(tid); gone && gone->stack) {
+            free(gone->stack);
+            gone->stack = 0;
+        }
+        schedule(now() + 1, Job{kJobDeleteThread, static_cast<std::uint32_t>(tid)});
         if (g_trace_modules) std::fprintf(stderr, "[iop] module %d started, result %d\n", id, static_cast<std::int32_t>(result));
         if ((result & 3u) == 1u) {
             const Module &m = g_modules[id];

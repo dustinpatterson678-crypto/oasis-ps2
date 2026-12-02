@@ -100,6 +100,19 @@ bool interlaced_odd_field();
 void mip_levels(const Context &c, std::uint32_t bp[7], std::uint32_t bw[7]);
 std::uint32_t address32(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y);
 std::uint32_t read_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y);
+// (ours, 2026-11-30) AN OBSERVER OF WHAT THE GS DRAWS, for a host that wants the game's shapes (the FFX port's Ring Gate build sends them
+// to his Minecraft mod). nullptr in every other build: kick() then costs one predicted branch. Both run on the thread that draws (the
+// render thread with the GS queue, else the emulation thread): draw for every primitive drawn, with the state it is drawn with and its
+// vertices; frame at each vblank the draws reach (trace::frame_start's places). Set once, before the game starts.
+struct DrawTap {
+    void (*draw)(const State &s, const Vertex *v, int count);
+    void (*frame)(std::uint64_t frame);
+};
+extern const DrawTap *g_draw_tap;
+// (ours, 2026-11-30) While true, the CPU copy of GS memory (memory()) also follows uploads, palette loads (State::clut) and GS-to-GS copies
+// when the GPU draws (it is only filled by downloads otherwise), so a DrawTap host can read the textures a draw wears. What the GPU itself
+// draws into memory is not copied back. False in every build but the FFX Ring Gate build's.
+extern bool g_mirror;
 void write_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t value);
 
 // The second read circuit of the picture: when a game turns on both circuits of the display (PMODE EN1 and EN2), the picture of

@@ -21,6 +21,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>  // (ours) request_guest_call
 #include <vector>
 
 namespace ps2::kernel {
@@ -112,7 +113,7 @@ bool g_in_handler = false;
 // The game routines the kernel is running to the end right now (run_guest), innermost last: what each is, where, and since when.
 // A routine that never returns is stuck there with the clock still running (issue #127), so the closing lines and the F9 report name
 // it. Written on entry and on return only, never per instruction.
-enum class Routine : std::uint8_t { kIntc = 1, kDmac, kAlarm, kSyscall };
+enum class Routine : std::uint8_t { kIntc = 1, kDmac, kAlarm, kSyscall, kHost };  // (ours) kHost: request_guest_call
 struct GuestCall {
     std::uint32_t address;
     Routine kind;
@@ -235,6 +236,7 @@ std::string routine_words(Routine kind, std::uint32_t number) {
     case Routine::kIntc: std::snprintf(b, sizeof b, "INTC %u (%s) handler", number, irq_name(false, number)); break;
     case Routine::kDmac: std::snprintf(b, sizeof b, "DMAC %u (%s) handler", number, irq_name(true, number)); break;
     case Routine::kAlarm: std::snprintf(b, sizeof b, "alarm %u callback", number); break;
+    case Routine::kHost: std::snprintf(b, sizeof b, "routine asked for by the host (%u)", number); break;  // (ours) request_guest_call
     default: std::snprintf(b, sizeof b, "system call 0x%02X (set by the game)", number); break;
     }
     return b;
@@ -293,6 +295,31 @@ std::uint32_t run_guest(Cpu &c, Routine kind, std::uint32_t number, std::uint32_
     c.cop0[12] = status;
     g_in_handler = nested;
     return result;
+}
+
+// (ours, 2026-11-30) request_guest_call (system.hpp): the host's asks, taken at the next safe point by run_host_calls (service).
+struct HostCall {
+    std::uint32_t address, a0, a1, a2, a3;
+    void (*done)(std::uint32_t, void *);
+    void *user;
+};
+std::mutex g_host_calls_lock;
+std::vector<HostCall> g_host_calls;
+std::atomic<bool> g_host_calls_waiting{false};
+std::uint32_t g_host_call_count = 0;
+
+void run_host_calls(Cpu &c) {
+    if (!g_host_calls_waiting.load(std::memory_order_acquire)) [[likely]] return;
+    std::vector<HostCall> calls;
+    {
+        std::lock_guard lock(g_host_calls_lock);
+        calls.swap(g_host_calls);
+        g_host_calls_waiting.store(false, std::memory_order_release);
+    }
+    for (const HostCall &h : calls) {
+        const std::uint32_t result = run_guest(c, Routine::kHost, ++g_host_call_count, h.address, h.a0, h.a1, h.a2, 0, h.a3);
+        if (h.done) h.done(result, h.user);
+    }
 }
 
 void run_traced(Cpu &c, bool dmac, unsigned cause, const std::vector<Handler> &handlers);
@@ -730,6 +757,7 @@ static void pace_release() {
 
 void service(Cpu &c) {
     if (g_in_handler) return;
+    run_host_calls(c);  // (ours, 2026-11-30) request_guest_call: never inside an interrupt handler, the game's thread between its own steps
     run_alarms(c);
     if (interrupts_enabled()) {
         for (unsigned guard = 0; guard < 16; ++guard) {
@@ -1502,6 +1530,14 @@ const char *syscall_name(std::uint32_t n) {
 }
 
 namespace ps2 {
+
+// (ours, 2026-11-30) system.hpp: queued here, run by kernel::run_host_calls at the game's next safe point.
+void request_guest_call(std::uint32_t address, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3,
+                        void (*done)(std::uint32_t, void *), void *user) {
+    std::lock_guard lock(kernel::g_host_calls_lock);
+    kernel::g_host_calls.push_back({address, a0, a1, a2, a3, done, user});
+    kernel::g_host_calls_waiting.store(true, std::memory_order_release);
+}
 
 void syscall(Cpu &c, std::uint32_t pc) {
     ++hw::g_slow_seq;  // a system call is something a waiting loop is not skipped over (hw.cpp, spin_watch)

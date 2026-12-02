@@ -5,6 +5,7 @@
 #include "../vif.hpp"
 #include "../vu_micro.hpp"
 
+#include "ps2/memory.hpp"
 #include "ps2/state.hpp"
 #include "ps2/system.hpp"
 
@@ -445,6 +446,35 @@ void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
     if (path & kEndPacket) [[unlikely]] {  // the message above, should it come through the vector thread's queue
         end_runaway_kick(qwc);
         return;
+    }
+    // (ours, 2026-12-01, a debugging aid) PS2_FIND_QWORD=<x>,<z> (hex): a GIF qword whose first word's low 16 bits are x and whose third word is z
+    // (a PACKED XYZ2 vertex) is reported with its path, the picture and where in EE RAM the bytes lie (Deadlocked's octagon shadow volume:
+    // which code builds it). Unset: one flag test.
+    static const std::pair<long, long> find = [] {
+        unsigned x = 0, z = 0;
+        const char *v = std::getenv("PS2_FIND_QWORD");
+        return v && std::sscanf(v, "%x,%x", &x, &z) == 2 ? std::pair<long, long>{static_cast<long>(x), static_cast<long>(z)} : std::pair<long, long>{-1, -1};
+    }();
+    if (find.first >= 0 && !(path & kTripFlag)) [[unlikely]] {
+        for (std::uint32_t i = 0; i < qwc; ++i) {
+            std::uint32_t w[4];
+            std::memcpy(w, data + static_cast<std::size_t>(i) * 16, 16);
+            const std::uint32_t fx = static_cast<std::uint32_t>(find.first), fz = static_cast<std::uint32_t>(find.second);
+            // PACKED XYZ2 (z in word 2) or XYZF2 (z << 4), or a 64-bit register value (REGLIST / A+D: x | y << 16, then z) in either half
+            const bool packed = (w[0] & 0xFFFFu) == fx && (w[2] == fz || w[2] == (fz << 4));
+            const bool low = (w[0] & 0xFFFFu) == fx && w[1] == fz, high = (w[2] & 0xFFFFu) == fx && w[3] == fz;
+            if (!packed && !low && !high) continue;
+            const std::uint8_t *ram = PS2_RAM;
+            const bool in_ram = data >= ram && data < ram + kRamSize;
+            static int told = 0;
+            if (++told <= 20) {
+                std::fprintf(stderr, "[find] path %d picture %u: qword %u of %u: %08X %08X %08X %08X, %s 0x%08X\n", path & 3, gs::present_frame(), i, qwc, w[0], w[1], w[2], w[3],
+                             in_ram ? "in EE RAM at" : "not in EE RAM (a copy), pointer low bits", in_ram ? static_cast<std::uint32_t>(data - ram) + i * 16 : static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(data)));
+                if (!in_ram)  // a copy: where in EE RAM the same 16 bytes lie now (the DMA source, if not yet overwritten)
+                    for (std::uint32_t a = 0; a + 16 <= kRamSize; a += 16)
+                        if (std::memcmp(ram + a, w, 16) == 0) std::fprintf(stderr, "[find]   the same qword in EE RAM at 0x%08X\n", a);
+            }
+        }
     }
     Held &h = g_held;
     if (path & kTripFlag) [[unlikely]] {  // a depth trip's ticket (out() above, or VIF1 DIRECT data: transfer_ticket), here on the vector thread

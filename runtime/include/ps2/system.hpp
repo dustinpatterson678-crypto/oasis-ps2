@@ -178,6 +178,13 @@ void set_pad_connected(int pad, bool connected);
 std::uint16_t pad_rumble(int pad = 0);
 // The pad state set above goes on to the controller ports at a frame boundary; a test with no frames calls this to take it over now.
 void latch_pads_now();
+// (ours, 2026-12-01, FFX cutscene skip: host/ffxmenu) FAST FORWARD: while on, a window run shows one picture in 30, drops the game's sound
+// and does not wait for the clock, so the game runs as fast as the PC can (the game itself runs exactly as always: same frames, same
+// inputs). set_pad_extra: buttons the host adds on top of the player's (bit = button as in --press); pad_buttons_held: what the player holds.
+void set_fast_forward(bool on);
+bool fast_forward();
+void set_pad_extra(std::uint16_t mask, int pad = 0);
+std::uint16_t pad_buttons_held(int pad = 0);
 void set_audio_sink(std::function<void(const std::int16_t *samples, std::size_t frames)> sink);
 // Writes the memory card file if the game changed the card since the last write; call it wherever the game can end. hurry: do not wait
 // long for the card (Ctrl+C, a crash).
@@ -190,10 +197,19 @@ bool memory_card_image(std::vector<std::uint8_t> &out, bool wait);
 // 2 when the card was busy, 3 when the copy could not be written. It prints nothing.
 int save_memory_card_after_crash(const char **where);
 
+// (ours, 2026-11-30) A ROUTINE OF THE GAME RUN FOR THE HOST: the routine at `address` with a0..a3, on the game's own thread at its next
+// safe point (where pending interrupts are taken: the game's registers kept and put back around it, as for an interrupt handler).
+// `done`, if given, gets its v0 on the emulation thread right after. Any thread may ask. Used by the FFX Ring Gate build to kill a fighter
+// through the game's own death step (projects\ffx-ps2\LEARNED.md); nothing calls it in any other build.
+void request_guest_call(std::uint32_t address, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3,
+                        void (*done)(std::uint32_t result, void *user) = nullptr, void *user = nullptr);
+
 // --- Keys of a window run (docs/play-keys.md): F5 quick save, F8 quick load, F9 problem report ---
 enum class QuickKey { save, load, report };
 // Asks for it; any thread may call this. The emulation does the work at the next frame boundary.
 void quick_request(QuickKey key);
+// (ours, 2026-12-01, FFX scene selector) the same, loading the given state file instead of the newest quick save
+void quick_load_file(const std::string &path);
 // What the player should be told. kind: 0 working on it, 1 saved, 2 loaded, 3 report written, 4 trouble. Returns the newest message
 // that was not taken yet.
 struct QuickNotice {

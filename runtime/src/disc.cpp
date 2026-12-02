@@ -1,3 +1,4 @@
+#include "ps2/lag.hpp"  // (ours) the lag debugger
 #include "ps2/disc.hpp"
 #include "ps2/disc_bundle.hpp"
 #include "ps2/hitch.hpp"
@@ -9,8 +10,11 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
+#include <mutex>
 #include <set>
+#include <vector>
 #include <string_view>
 
 namespace ps2::disc {
@@ -31,6 +35,13 @@ std::map<std::string, Entry> g_index;
 std::map<std::string, Entry> g_index1;
 bool g_walking_layer1 = false;
 bool g_indexed = false;  // the reads while the file system is being read are not the game's
+// (ours, 2026-12-01) where each layer-0 file's directory record lies on the disc (byte offset of the record), for the mods folder:
+// a replaced file's record is rewritten in every read of that directory sector, so a game that reads the directory itself (not
+// only sceCdSearchFile) finds the new place and size too.
+std::map<std::string, std::vector<std::uint64_t>> g_records;
+std::string g_overlay_dir;  // (ours) the mods folder mount_overlay was given, applied again by every open()
+bool g_overlay_applied = false;
+void apply_overlay();
 
 std::uint32_t u32(const std::uint8_t *p) {
     std::uint32_t v;
@@ -87,6 +98,7 @@ void walk(std::uint32_t base, std::uint32_t lba, std::uint32_t size, const std::
             g_index.emplace(path, entry);  // layer 0's entry wins
         } else {
             g_index[path] = entry;
+            g_records[path].push_back(std::uint64_t{base + lba} * kSector + static_cast<std::uint64_t>(rec - data.data()));
         }
         if (dir) walk(base, u32(rec + 2), u32(rec + 10), path + "/", depth + 1, seen);
     }
@@ -154,6 +166,8 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
     g_layer1 = 0;  // a second image without a second layer must not keep the first one's
     g_index.clear();
     g_index1.clear();
+    g_records.clear();
+    g_overlay_applied = false;  // (ours) a new image: the mods folder is laid over it again below
     g_indexed = false;
     index_layer(16, 0);
     std::uint8_t pvd[kSector];
@@ -173,12 +187,14 @@ bool open(const std::string &name, std::uint64_t size, Reader reader, Probe prob
                  static_cast<unsigned long long>(g_size / kSector), g_layer1);
     g_indexed = true;
     if (!os::env("PS2_DISC_CHECK").empty()) self_check();
+    if (!g_overlay_dir.empty()) apply_overlay();  // (ours) a disc swap keeps the mods folder
     return true;
 }
 
 bool is_open() { return static_cast<bool>(g_reader); }
 
 bool read(std::uint32_t sector, std::uint32_t count, void *out) {
+    lag::Scope lag_scope(lag::kDisc);
     if (!g_reader) return false;
     const cost::Timer time_it(cost::kDisc);
     const std::size_t want = static_cast<std::size_t>(count) * kSector;
@@ -258,6 +274,129 @@ std::optional<Entry> find(const std::string &raw, int layer) {
         if (it != g_index1.end()) return it->second;
     }
     return find(raw);  // layer 0, a one-layer disc, or a path only layer 0 has (as before)
+}
+
+// (ours, 2026-12-01, HP3 port session; approved by local_8b1370c7 as the base of PS2-PORTS.md's "Custom assets" plan) THE MODS FOLDER.
+// Every file under <game dir>/mods/<disc path> (e.g. mods/BIG/GUI.BIG) is served in place of the disc's file of that path: new models,
+// textures, sounds, data, menus, with the player's disc never written and the stock game back as soon as the folder is gone. A file
+// that fits the old file's sectors stays where it was; a bigger one gets new sectors after the end of the disc. The game finds it both
+// ways a PS2 game looks for files: sceCdSearchFile / fileio (find(): the index holds the new place and size) and its own reading of the
+// directory (each read of a directory sector gets the file's record rewritten: ISO 9660 extent at +2 and size at +10, little- and
+// big-endian). Each overlaid file is logged once at the start ("[mods] ..."). With no folder nothing here runs: the reader stays the
+// disc's own. First user: Harry Potter and the Prisoner of Azkaban's title menu (BIG/GUI.BIG holds POA_FE), hp3-port\PORT.md.
+namespace {
+
+struct Overlay {
+    std::string key, host;
+    std::uint32_t sector = 0, size = 0;  // where and how big the game now finds it
+    std::vector<std::uint64_t> records;  // byte offsets of its directory records on the disc
+    std::FILE *fp = nullptr;
+};
+std::vector<Overlay> g_overlays;
+std::mutex g_overlay_lock;
+Reader g_base_reader;
+
+void put_both(std::uint8_t *field, std::uint32_t v) {  // ISO 9660 both-byte-order field: 4 bytes little-endian, then 4 big-endian
+    std::memcpy(field, &v, 4);
+    field[4] = static_cast<std::uint8_t>(v >> 24);
+    field[5] = static_cast<std::uint8_t>(v >> 16);
+    field[6] = static_cast<std::uint8_t>(v >> 8);
+    field[7] = static_cast<std::uint8_t>(v);
+}
+
+std::size_t overlay_read(std::uint64_t offset, void *out, std::size_t bytes) {
+    std::size_t got = g_base_reader ? g_base_reader(offset, out, bytes) : 0;
+    auto *dst = static_cast<std::uint8_t *>(out);
+    const std::uint64_t end = offset + bytes;
+    std::lock_guard<std::mutex> guard(g_overlay_lock);
+    for (Overlay &o : g_overlays) {
+        const std::uint64_t a = std::uint64_t{o.sector} * kSector, z = a + (std::uint64_t{o.size} + kSector - 1) / kSector * kSector;
+        if (a < end && z > offset) {
+            const std::uint64_t from = std::max(a, offset), to = std::min(z, end);
+            std::uint8_t *d = dst + (from - offset);
+            std::memset(d, 0, static_cast<std::size_t>(to - from));  // past the file's end: zeros, as a disc's last sector
+            const std::uint64_t at = from - a;
+            if (at < o.size) {
+#if defined(_WIN32)
+                const bool sought = _fseeki64(o.fp, static_cast<long long>(at), SEEK_SET) == 0;
+#else
+                const bool sought = fseeko(o.fp, static_cast<off_t>(at), SEEK_SET) == 0;
+#endif
+                if (sought) (void)std::fread(d, 1, static_cast<std::size_t>(std::min<std::uint64_t>(to - from, o.size - at)), o.fp);
+            }
+            got = std::max<std::size_t>(got, static_cast<std::size_t>(to - offset));
+        }
+        for (const std::uint64_t r : o.records)
+            if (r >= offset && r + 18 <= end) {
+                put_both(dst + (r - offset) + 2, o.sector);
+                put_both(dst + (r - offset) + 10, o.size);
+            }
+    }
+    return got;
+}
+
+void apply_overlay() {
+    namespace fs = std::filesystem;
+    if (g_overlay_applied) return;
+    {
+        std::lock_guard<std::mutex> guard(g_overlay_lock);
+        for (Overlay &o : g_overlays)
+            if (o.fp) std::fclose(o.fp);
+        g_overlays.clear();
+    }
+    std::error_code ec;
+    const fs::path root = os::path(g_overlay_dir);
+    if (!fs::is_directory(root, ec)) return;  // no mods folder: the disc as it is
+    std::uint64_t next = (g_size + kSector - 1) / kSector;  // the first sector after the disc
+    std::vector<Overlay> found;
+    for (fs::recursive_directory_iterator it(root, ec), stop; !ec && it != stop; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const std::string rel = os::utf8(fs::relative(it->path(), root, ec));
+        const std::string key = index_key(rel);
+        const auto entry = g_index.find(key);
+        if (entry == g_index.end() || entry->second.directory) {
+            std::fprintf(stderr, "[mods] %s: the disc has no file %s, not used\n", rel.c_str(), key.c_str());
+            continue;
+        }
+        const std::uintmax_t size = fs::file_size(it->path(), ec);
+        if (ec || size > 0xFFFFFFFFull) continue;
+        Overlay o;
+        o.key = key;
+        o.host = os::utf8(it->path());
+        o.fp = os::open(o.host, "rb");
+        if (!o.fp) {
+            std::fprintf(stderr, "[mods] %s: cannot open, not used\n", o.host.c_str());
+            continue;
+        }
+        const std::uint64_t room = (std::uint64_t{entry->second.size} + kSector - 1) / kSector * kSector;
+        o.sector = size <= room ? entry->second.sector : static_cast<std::uint32_t>(next);
+        if (size > room) next += (size + kSector - 1) / kSector;
+        o.size = static_cast<std::uint32_t>(size);
+        if (const auto rec = g_records.find(key); rec != g_records.end()) o.records = rec->second;
+        std::fprintf(stderr, "[mods] %s replaces the disc's %s (%u bytes at sector %u, the disc's: %u bytes at sector %u)\n", o.host.c_str(),
+                     key.c_str(), o.size, o.sector, entry->second.size, entry->second.sector);
+        entry->second.sector = o.sector;
+        entry->second.size = o.size;
+        if (const auto e1 = g_index1.find(key); e1 != g_index1.end()) e1->second = entry->second;
+        found.push_back(std::move(o));
+    }
+    if (found.empty()) return;
+    {
+        std::lock_guard<std::mutex> guard(g_overlay_lock);
+        g_overlays = std::move(found);
+    }
+    g_size = std::max<std::uint64_t>(g_size, next * kSector);
+    g_base_reader = g_reader;
+    g_reader = overlay_read;
+    g_overlay_applied = true;
+}
+
+}
+
+void mount_overlay(const std::string &dir) {
+    if (dir.empty() || (g_overlay_applied && dir == g_overlay_dir)) return;
+    g_overlay_dir = dir;
+    if (is_open()) apply_overlay();
 }
 
 namespace {

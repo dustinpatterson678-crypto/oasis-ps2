@@ -13,5 +13,9 @@ void set_overlay(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t h
 // The last picture of the game once more, with the picture look of now and the overlay: for a game that waits (the menu is open) and
 // sends no new pictures. False when there is no window surface or no picture yet.
 bool present_again();
+// (ours, 2026-12-01, the hub's game switcher "like a demo disc", projects/hub/DESIGN.md) ANOTHER GAME'S PICTURE in this window: a port that
+// runs as a module inside this exe (host/guest.cpp) hands its finished picture (bgra: blue in the low byte, width x height), which fills
+// the window with its own shape kept. This game waits meanwhile, so nothing else presents. False when there is no window surface.
+bool present_guest(const std::uint32_t *bgra, std::uint32_t width, std::uint32_t height);
 
 }  // namespace ps2::gs::gpu

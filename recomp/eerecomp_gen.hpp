@@ -97,6 +97,7 @@ struct LiveRequest {
     std::string prefix;                  // names the functions of the library (unique inside the runner)
     std::vector<std::uint32_t> entries;  // absolute addresses to translate from
     std::uint64_t stamp = 0;             // not 0: the stamp the library carries (CodegenOptions::live_stamp)
+    std::vector<std::uint32_t> hooks;    // (ours) function entries with a host hook (CodegenOptions::hooks; games\<game>\hooks.txt)
     bool focused = false;                // true: translate only what the entries reach (an earlier library covers the rest of the image)
     bool sparse_checks = false;          // true: the image is checked by the first words of its functions (entry_head_checks)
     std::vector<std::uint32_t> candidates;  // words of memory that point into the image: possible function starts (Search::candidates)

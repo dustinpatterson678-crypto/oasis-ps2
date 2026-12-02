@@ -184,6 +184,9 @@ fi
 echo "${elf#$ROOT/}"
 toggles=()
 [ ! -f "$game/toggles.txt" ] || toggles=(--toggles "$game/toggles.txt")  # instructions a patch switches at run time (pnach.py)
+# (ours, 2026-12-01, KH session) <game dir>/aot-hooks.txt: host hooks in the BUILT-IN code too (eerecomp --hooks; ps2/hooks.hpp). Only a
+# game folder that has this file gets them (KH: runtime/src/kh_scene.cpp); every other game builds exactly as before.
+[ ! -f "$game/aot-hooks.txt" ] || toggles+=(--hooks "$game/aot-hooks.txt")
 modules=()
 if grep -q SNR2 "$elf" || grep -qa xff2 "$elf"; then
   "${py[@]}" -I "$here/disc.py" modules "$iso" "$game/modules"

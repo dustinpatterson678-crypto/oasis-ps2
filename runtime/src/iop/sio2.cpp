@@ -308,9 +308,17 @@ void page_ecc(const std::uint8_t *data, std::uint8_t *spare) {
 std::string card_problem(const std::uint8_t *data, std::size_t size) {
     if (size != kCardBytes) return "it has " + std::to_string(size) + " bytes, a card has " + std::to_string(kCardBytes);
     std::size_t bad = 0, first_bad = 0;
+    // (2026-11-30) The rest of the superblock's cluster (pages 1 .. pages-per-cluster - 1 of a formatted card) is never read by mcman:
+    // the superblock is the first 340 bytes of page 0 and nothing else lives in cluster 0. Real case: his PCSX2 card (Mcd001.ps2, the
+    // one with his FFX save) has 8 bytes (ec f0 d5 9e a6 e7 38 b7) at the start of page 1 beside the ECC of an erased page, the only
+    // page of 16384 that misfits; a console reads that card fine, but here the whole card was called damaged and swapped for a new one,
+    // so FFX booted with no Load Game. A card cut short or zeroed still fails on the pages that matter.
+    const bool formatted = data[512 + 15] != 0xFF && std::memcmp(data, "Sony PS2 Memory Card Format ", 28) == 0;
+    const std::size_t cluster_pages = formatted ? std::min<std::size_t>(data[42] | data[43] << 8, 2) : 1;  // (an 8 MB card: 2; checked below)
     for (std::size_t page = 0; page < kPages; ++page) {
         const std::uint8_t *p = data + page * kPageBytes, *spare = p + 512;
         if (spare[15] == 0xFF) continue;
+        if (page > 0 && page < cluster_pages) continue;
         for (int i = 0; i < 4; ++i)
             if (!chunk_readable(p + i * 128, spare + i * 3)) {
                 if (!bad++) first_bad = page;

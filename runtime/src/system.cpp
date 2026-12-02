@@ -1,3 +1,4 @@
+#include "ps2/lag.hpp"  // (ours) the lag debugger
 #include "dmac.hpp"
 #include "gs/gif.hpp"
 #include "vif.hpp"
@@ -60,8 +61,13 @@
 
 namespace ps2 {
 
+void kh_scene_install();  // (ours, 2026-12-01, KH session) runtime/src/kh_scene.cpp
+
 Cpu g_cpu;
 Options g_options;
+// (ours, 2026-11-30, FFX gore) a host call once a frame on the emulation thread, after the frame's patches (host/gore/gore.cpp declares and
+// sets it; nothing else does). Not on_vblank: the window and headless runners assign that one after the host's set-up has run.
+std::function<void()> g_on_frame;
 
 bool frame_capture_requested(std::uint64_t frame) {
     if (g_options.frame_every && frame % g_options.frame_every == 0) return true;
@@ -194,6 +200,8 @@ void apply_presses() {
 std::mutex g_pad_lock;
 PadSample g_pad_in[2];
 unsigned g_pad_dirty = 0;  // ports whose state the host changed since the last frame
+std::uint16_t g_pad_extra[2] = {0, 0};  // (ours, 2026-12-01, FFX cutscene skip) buttons host code adds on top of the player's (set_pad_extra)
+std::atomic<bool> g_fast_forward{false};  // (ours, 2026-12-01) set_fast_forward
 
 void pad_init() {
     static const bool once = [] {
@@ -211,6 +219,8 @@ void latch_pads() {
         pad_init();
         pads[0] = g_pad_in[0];
         pads[1] = g_pad_in[1];
+        pads[0].buttons |= g_pad_extra[0];  // (ours, 2026-12-01) the host's own presses (set_pad_extra), on top of the player's
+        pads[1].buttons |= g_pad_extra[1];
         apply = g_pad_dirty;
         g_pad_dirty = 0;
     }
@@ -403,12 +413,32 @@ void vblank() {
         }
     }
     report_load();
+    lag::frame_end(g_frames);  // (ours) PS2_LAG: the frame that just ended, by part
     time_frames();
     apply_presses();
     latch_pads();
     quick::frame_check();
     apply_patches(false);
+    if (g_on_frame) g_on_frame();  // (ours, 2026-11-30, FFX gore)
     track_words();
+    // (ours, 2026-11-30 overnight) PS2_SCALE_AT=<frame>:<scale>[,<frame>:<scale>...] (a test aid): switch the inner resolution at those
+    // frames exactly as the quick menu does in a window (set_video_scale; the GPU takes it at its next entry), to test a LIVE switch
+    // without a window: his 18:20 play switched 4x -> 1x live and then showed scrambled character textures.
+    {
+        static const std::string plan = os::env("PS2_SCALE_AT");
+        if (!plan.empty()) [[unlikely]] {
+            for (std::size_t at = 0; at < plan.size();) {
+                const std::size_t end = std::min(plan.find(',', at), plan.size());
+                const std::string item = plan.substr(at, end - at);
+                const std::size_t colon = item.find(':');
+                if (colon != std::string::npos && std::strtoull(item.c_str(), nullptr, 10) == g_frames) {
+                    set_video_scale(static_cast<std::uint32_t>(std::strtoul(item.c_str() + colon + 1, nullptr, 10)));
+                    std::fprintf(stderr, "[test] PS2_SCALE_AT: resolution %s at frame %llu\n", item.c_str() + colon + 1, static_cast<unsigned long long>(g_frames));
+                }
+                at = end + 1;
+            }
+        }
+    }
     ee::live::frame_tick();   // code windows that settled are translated in the background, finished libraries come in here (docs/gvz.md)
     path1_vblank_fence();
     if (g_options.on_vblank) g_options.on_vblank();
@@ -516,7 +546,56 @@ bool request_state_operation(bool loading, const char *path, void (*complete)(bo
 }
 
 void set_video_options(std::uint32_t options) { g_video_options.store(options, std::memory_order_relaxed); }
-std::uint32_t video_options() { return g_video_options.load(std::memory_order_relaxed); }
+// (ours, 2026-11-30) PS2_NIS=1: video option bit 3, NVIDIA Image Scaling in the present pass (blit.wgsl nis_scene), for tests until the
+// game's own Options menu has the setting (his rule: settings inside the game's menus)
+// (2026-12-01) the NIS switch has its own atomic (set_video_nis, any thread: the game's Options menu runs on the emulation thread).
+std::atomic<bool> g_video_nis{std::getenv("PS2_NIS") && std::string(std::getenv("PS2_NIS")) == "1"};
+void set_video_nis(bool on) { g_video_nis.store(on, std::memory_order_relaxed); }
+bool video_nis() { return g_video_nis.load(std::memory_order_relaxed); }
+std::uint32_t video_options() {
+    return (g_video_options.load(std::memory_order_relaxed) & ~8u) | (video_nis() ? 8u : 0u);
+}
+std::atomic<int> g_fullscreen_request{-2}, g_sharp_2d_request{-1}, g_sharp_2d_next{1};
+std::atomic<bool> g_is_fullscreen{false};
+void request_fullscreen(int on) { g_fullscreen_request.store(on); }
+int take_fullscreen_request() { return g_fullscreen_request.exchange(-2); }
+bool is_fullscreen() { return g_is_fullscreen.load(); }
+void note_fullscreen(bool on) { g_is_fullscreen.store(on); }
+void request_sharp_2d(int sharp) { g_sharp_2d_request.store(sharp); }
+int take_sharp_2d_request() { return g_sharp_2d_request.exchange(-1); }
+int sharp_2d_next() { return g_sharp_2d_next.load(); }
+std::atomic<bool> g_game_menu_settings{false};
+void set_game_menu_settings(bool on) { g_game_menu_settings.store(on); }
+bool game_menu_settings() { return g_game_menu_settings.load(); }
+void note_sharp_2d_next(int sharp) { g_sharp_2d_next.store(sharp); }
+// (ours, 2026-12-01, Reignited menu session) QUIT and CHANGE KEYS from the game's own menu: mailboxes between the emulation thread (the
+// game's menu hooks) and the window's loop (ps2/video.hpp).
+std::atomic<bool> g_quit_request{false}, g_key_defaults_request{false}, g_key_capturing{false};
+std::atomic<int> g_key_capture_request{-2};
+std::mutex g_key_rows_mutex;
+std::vector<KeyRowText> g_key_rows;
+std::string g_key_note_text;
+void request_quit() { g_quit_request.store(true); }
+bool take_quit_request() { return g_quit_request.exchange(false); }
+std::vector<KeyRowText> key_rows() {
+    std::lock_guard<std::mutex> lock(g_key_rows_mutex);
+    return g_key_rows;
+}
+std::string key_note() {
+    std::lock_guard<std::mutex> lock(g_key_rows_mutex);
+    return g_key_note_text;
+}
+void note_key_rows(std::vector<KeyRowText> rows, std::string note) {
+    std::lock_guard<std::mutex> lock(g_key_rows_mutex);
+    g_key_rows = std::move(rows);
+    g_key_note_text = std::move(note);
+}
+void request_key_capture(int action) { g_key_capture_request.store(action); }
+int take_key_capture_request() { return g_key_capture_request.exchange(-2); }
+bool key_capturing() { return g_key_capturing.load(); }
+void note_key_capturing(bool on) { g_key_capturing.store(on); }
+void request_key_defaults() { g_key_defaults_request.store(true); }
+bool take_key_defaults_request() { return g_key_defaults_request.exchange(false); }
 void set_video_scale(std::uint32_t scale) { g_video_scale.store(scale, std::memory_order_relaxed); }
 std::uint32_t video_scale() { return g_video_scale.load(std::memory_order_relaxed); }
 
@@ -800,6 +879,8 @@ void boot(std::uint32_t entry, const std::vector<std::string> &args) {
     kernel::reset();
     if (!g_options.disc_path.empty() && (!g_options.disc_program || !disc::is_open()) && !disc::open(g_options.disc_path))
         std::fprintf(stderr, "[ee] cannot open disc image %s\n", g_options.disc_path.c_str());
+    // (ours, 2026-12-01) the game folder's mods\ served in place of the disc's files (disc.cpp mount_overlay); no folder, no change
+    if (!g_options.game_dir.empty() && disc::is_open()) disc::mount_overlay(os::utf8(std::filesystem::path(os::path(g_options.game_dir)) / "mods"));
     iop::set_trace(g_options.trace_iop_modules, g_options.trace_iop_hle);
     iop::reset();
     std::vector<std::string> guest_args = args;
@@ -822,6 +903,7 @@ void boot(std::uint32_t entry, const std::vector<std::string> &args) {
     kernel::start_main_thread(entry, 0, static_cast<std::uint32_t>(guest_args.size()), argv);
     setup_pace();
     apply_patches(true);
+    kh_scene_install();  // (ours, 2026-12-01, KH session) PS2_KH_SCENE: nothing without it (runtime/src/kh_scene.cpp)
     schedule(hw::kEventVblank, frame_cycles(), vblank);
 }
 
@@ -1239,6 +1321,20 @@ void set_pad_connected(int pad, bool connected) {
 }
 // For tests without a running emulation (host/pad_test.cpp): take over the host's pad state now, as the next frame boundary would.
 void latch_pads_now() { latch_pads(); }
+// (ours, 2026-12-01, FFX cutscene skip: host/ffxmenu) FAST FORWARD and the host's own presses (system.hpp)
+void set_fast_forward(bool on) { g_fast_forward.store(on, std::memory_order_relaxed); }
+bool fast_forward() { return g_fast_forward.load(std::memory_order_relaxed); }
+void set_pad_extra(std::uint16_t mask, int pad) {
+    if (pad < 0 || pad > 1) return;
+    std::lock_guard<std::mutex> hold(g_pad_lock);
+    if (g_pad_extra[pad] != mask) g_pad_dirty |= 1u << pad;
+    g_pad_extra[pad] = mask;
+}
+std::uint16_t pad_buttons_held(int pad) {
+    if (pad < 0 || pad > 1) return 0;
+    std::lock_guard<std::mutex> hold(g_pad_lock);
+    return g_pad_in[pad].buttons;
+}
 std::uint16_t pad_rumble(int pad) { return iop::sio2::rumble(pad); }
 void set_audio_sink(std::function<void(const std::int16_t *, std::size_t)> sink) { iop::spu2::set_sink(std::move(sink)); }
 

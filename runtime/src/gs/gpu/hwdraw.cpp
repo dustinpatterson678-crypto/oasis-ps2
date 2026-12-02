@@ -3858,10 +3858,10 @@ int live_route(const std::uint32_t *s) {
     if (!only_class(l.two_pass ? 1 : l.alpha_two ? 2 : 0)) return 0;
     static const std::string only_fbp = os::env("PS2_GPU_HW_ONLY_FBP");  // bisecting a wrong picture: only the pictures at these frame-buffer bases (blocks, comma separated) are drawn by the card
     if (!only_fbp.empty() && ("," + only_fbp + ",").find("," + std::to_string(s[1]) + ",") == std::string::npos) return 0;
-    static const std::string no = os::env("PS2_GPU_HW_DEBUG_NO");  // bisecting: shapes with these features go to the painter (tex, blend, atest, z, self = the texture is the picture drawn on, tex4 = 4-bit texture)
+    static const std::string no = os::env("PS2_GPU_HW_DEBUG_NO");  // bisecting: shapes with these features go to the painter (tex, blend, atest, z, self = the texture is the picture drawn on, tex4 = 4- or 8-bit texture; t8 / t4 each alone; tbp0 = a texture at block 0, where Deadlocked streams its world textures)
     if (!no.empty()) {
         const auto has = [&](const char *k) { return ("," + no + ",").find(std::string(",") + k + ",") != std::string::npos; };
-        if ((has("tex") && (s[0] & 2u)) || (has("blend") && (s[0] & 8u)) || (has("atest") && (s[0] & 64u)) || (has("z") && (s[0] & 512u)) || (has("self") && (s[0] & 2u) && s[12] == s[1]) || (has("tex4") && (s[0] & 2u) && (s[14] == 0x14 || s[14] == 0x13)) || (has("afail1") && (s[0] & 64u) && ((s[7] >> 4) & 3u) == 1) || (has("afail2") && (s[0] & 64u) && ((s[7] >> 4) & 3u) == 2)) return 0;
+        if ((has("tex") && (s[0] & 2u)) || (has("blend") && (s[0] & 8u)) || (has("atest") && (s[0] & 64u)) || (has("z") && (s[0] & 512u)) || (has("self") && (s[0] & 2u) && s[12] == s[1]) || (has("tex4") && (s[0] & 2u) && (s[14] == 0x14 || s[14] == 0x13)) || (has("t8") && (s[0] & 2u) && s[14] == 0x13) || (has("t4") && (s[0] & 2u) && s[14] == 0x14) || (has("tbp0") && (s[0] & 2u) && s[12] == 0) || (has("afail1") && (s[0] & 64u) && ((s[7] >> 4) & 3u) == 1) || (has("afail2") && (s[0] & 64u) && ((s[7] >> 4) & 3u) == 2)) return 0;
     }
     if (!pipelines_ok(l)) {
         if (g_route_waits) ++g_waited_routes;

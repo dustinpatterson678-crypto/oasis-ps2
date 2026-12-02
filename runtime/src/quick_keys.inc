@@ -627,9 +627,17 @@ void save() {
 }
 
 // The window thread plays the audio queue, which still holds the sound from before the load; it clears it when it sees the notice.
+std::string g_load_file;  // (ours, 2026-12-01, FFX scene selector) quick_load_file: this state instead of the newest quick save
+std::mutex g_load_file_lock;
+
 void load() {
     worker().drain(10000);  // a save made a moment ago must be in the folder
-    const std::vector<fs::path> all = quick_states();
+    std::string named;
+    {
+        std::lock_guard<std::mutex> hold(g_load_file_lock);
+        named.swap(g_load_file);
+    }
+    const std::vector<fs::path> all = named.empty() ? quick_states() : std::vector<fs::path>{os::path(named)};
     if (all.empty()) {
         notice(4, "No quick save yet. Press F5 to make one.");
         return;
@@ -1070,6 +1078,15 @@ bool replay_begin() {
     std::fprintf(stderr, "[replay] %s: frames %llu to %llu, %zu checkpoints\n", g_options.replay_path.c_str(), static_cast<unsigned long long>(r.began),
                  static_cast<unsigned long long>(r.end), r.checks.size());
     return true;
+}
+
+// (ours, 2026-12-01, FFX scene selector: host/ffxmenu) loads THIS state file at the next frame boundary, as F8 does with the newest
+void quick_load_file(const std::string &path) {
+    {
+        std::lock_guard<std::mutex> hold(quick::g_load_file_lock);
+        quick::g_load_file = path;
+    }
+    quick_request(QuickKey::load);
 }
 
 void quick_request(QuickKey key) {

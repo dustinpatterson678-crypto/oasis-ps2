@@ -13,6 +13,9 @@ namespace ps2 {
 
 extern std::uint8_t g_vu0_code[4096];
 extern std::uint8_t g_vu0_mem[4096];
+// (ours, 2026-11-30) set whenever VU0's code or data memory is handed out to the EE, a DMA or VIF0 (memory.cpp, dmac.cpp, vif.cpp): a parked VU0
+// program woken through its memory must run at the next EE<->VU0 move (vu0_slice), not up to 4,096 moves later
+extern bool g_vu0_mem_touched;
 extern std::uint8_t g_vu1_code[16384];
 extern std::uint8_t g_vu1_mem[16384];
 

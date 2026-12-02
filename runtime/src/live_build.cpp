@@ -95,8 +95,12 @@ HANDLE compiler_job() {
 // Starts a program with its output (both streams) appended to log. Runs below normal priority, the game comes first, unless the
 // machine is so busy that this left the compiler no time at all (normal_priority) or the caller asks for normal priority.
 bool spawn(const std::vector<std::string> &args, const fs::path &log, Process &out, bool below_normal) {
-    const bool low = below_normal && !toolchain().normal_priority.load();
+    bool low = below_normal && !toolchain().normal_priority.load();
 #ifdef _WIN32
+    // (ours, 2026-11-30, his rule: tests and builds below normal so his own game comes first) a runner that was started below normal (a
+    // test) never starts a compiler above itself, not even for a build the game waits for: 11 clang++ at normal priority were seen
+    // during a test's preparing step
+    if (const DWORD mine = GetPriorityClass(GetCurrentProcess()); mine == BELOW_NORMAL_PRIORITY_CLASS || mine == IDLE_PRIORITY_CLASS) low = true;
     std::wstring line;
     for (const std::string &a : args) {
         if (!line.empty()) line += L' ';
@@ -173,6 +177,9 @@ int wait_for(Process &p, Tick tick) {
 // processes started later are not made nice either way (normal_priority).
 void raise_priority(Process &p) {
 #ifdef _WIN32
+    // (ours, 2026-11-30 overnight) never above the runner itself: a test started below normal raised its "urgent" compilers to normal
+    // here (spawn() already kept new ones low), and ~16 clang++ at normal priority lagged his PC to 2 fps (20:1x, a scale measurement)
+    if (const DWORD mine = GetPriorityClass(GetCurrentProcess()); mine == BELOW_NORMAL_PRIORITY_CLASS || mine == IDLE_PRIORITY_CLASS) return;
     if (p.handle) SetPriorityClass(p.handle, NORMAL_PRIORITY_CLASS);
 #else
     if (p.pid > 0) setpriority(PRIO_PROCESS, static_cast<id_t>(p.pid), 0);

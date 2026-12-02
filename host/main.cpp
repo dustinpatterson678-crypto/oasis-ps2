@@ -42,6 +42,12 @@
 #include <deque>
 #include <mutex>
 #endif
+#ifdef PS2_RINGGATE
+#include "ringgate/pine.hpp"  // (ours, 2026-11-30) his Ring Gate build only
+#include "ringgate/feed.hpp"
+#include "gore/gore.hpp"  // (ours, 2026-11-30, FFX gore)
+#include "ffxmenu/ffxmenu.hpp"  // (ours, 2026-12-01, his Mods entry in FFX main menu)
+#endif
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -945,6 +951,24 @@ int main(int argc, char **argv) {
         if (const std::string serial = disc_serial(program_location); !serial.empty()) ps2::os::set_env("PS2_WINDOW_TITLE", serial);
     if (window && !open_window(fullscreen)) return 1;
     if (window) ps2::crash::enter_thread(ps2::crash::Thread::Gpu);  // this thread shows the pictures from now on
+#endif
+#ifdef PS2_RINGGATE
+    // (ours, 2026-11-30) HIS RING GATE BUILD only (CMake PS2_RINGGATE=ON; the release build has none of this): Ring Gate reads and writes
+    // this game's memory through PINE, as it does PCSX2's (host/ringgate/pine.cpp). PS2_PINE=0 turns it off for a run.
+    if (ps2::os::env("PS2_PINE") != "0") {
+        const std::string serial = disc_serial(program_location);
+        // (the title as PCSX2 gives it, from its game list: PS2_PINE_TITLE from the launcher, "Final Fantasy X"; the serial alone made Ring
+        // Gate write "SLUS-20312" over his notes' title in a test, 2026-11-30 14:39)
+        const std::string title = ps2::os::env("PS2_PINE_TITLE");
+        ps2rg::pine_start(serial, title.empty() ? serial : title, ps2::os::utf8(data_dir / "states"));
+    }
+    // ... and sees what it draws through the picture feed (host/ringgate/feed.cpp), in RINGGATE_DIR (his launcher names Ring Gate's
+    // folder, ring-gate\runtime\pcsx2\ringgate), sent only while Ring Gate asks for it there (live.on)
+    if (const std::string dir = ps2::os::env("RINGGATE_DIR"); !dir.empty()) ps2rg::feed_start(dir);
+    // (ours, 2026-11-30, FFX gore) Storm Engine gore in battles (host/gore/gore.cpp); OFF unless PS2_GORE or <game dir>/gore.txt says 1 or 2
+    ps2gore::start(ps2::g_options.game_dir);
+    // (ours, 2026-12-01, FFX session) his "Mods" entry above Sphere Grid in FFX main menu (host/ffxmenu/ffxmenu.cpp); only where FFX hooks are built in
+    ffxmenu::start(ps2::g_options.game_dir);
 #endif
     // Vector programs the build does not know are compiled in the background while the game runs (docs/vu-live.md). On in a window,
     // off in headless runs unless PS2_VU_LIVE asks: PS2_VU_LIVE=1 (or a folder for the compiled libraries), PS2_VU_LIVE=0 switches it off.

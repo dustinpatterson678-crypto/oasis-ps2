@@ -1,4 +1,5 @@
 #include "gs.hpp"
+#include "ps2/lag.hpp"  // (ours) the lag debugger
 
 #include "gif.hpp"
 #include "queue.hpp"
@@ -41,6 +42,8 @@ bool any();  // PS2_TRACE_DRAWS is set: kick() looks at this flag instead of cal
 
 State g_state;
 std::uint32_t g_setup_generation = 0;
+bool g_mirror = false;  // (ours, 2026-11-30) gs.hpp: the CPU copy follows uploads while the GPU draws (FFX Ring Gate build only)
+const DrawTap *g_draw_tap = nullptr;  // (ours, 2026-11-30) gs.hpp: nullptr unless a host observes the draws
 
 void serve_state(const void *payload);
 
@@ -64,6 +67,9 @@ bool cpu_raster() { return gpu::mode() != gpu::Mode::primary; }
 constexpr bool gpu_on() { return false; }
 constexpr bool cpu_raster() { return true; }
 #endif
+// (ours, 2026-11-30) g_mirror (gs.hpp): the CPU copy of GS memory also follows uploads, palette loads and GS-to-GS copies while the GPU
+// draws, for a host that reads textures from it (the FFX Ring Gate build's picture feed). Off: as before, nothing more is done.
+inline bool cpu_side() { return cpu_raster() || ps2::gs::g_mirror; }
 
 bool trace_display() {
     static const bool enabled = std::getenv("PS2_TRACE_DISPLAY") != nullptr;
@@ -234,12 +240,21 @@ struct CachedDownload {
     std::vector<std::uint8_t> data;
     std::uint64_t used;
     std::uint64_t frame = 0;  // the frame the game last asked for this rectangle (frames_run)
+    // (2026-11-30, Ratchet: Deadlocked) the emulation thread's own record of the asks: the frame of the last one and how many frames
+    // in a row it was asked exactly once (reset by a second ask in one frame or a frame left out). Only the emulation thread writes them.
+    std::uint64_t asked = ~0ull, streak = 0;
 };
 
 // A cached download stands in for a fresh one only while the game reads the same rectangle every frame or so (the case the cache is
 // for: the answer is then one frame old). A read of a rectangle last asked for longer ago than this waits for the real contents:
 // Urban Reign reads its pause background once per pause, and the cache gave it the picture of the pause before.
 constexpr std::uint64_t kCacheFrames = 2;
+// (2026-11-30) ...and only for a STEADY reader: one ask per frame for kSteadyFrames frames in a row before this one. Ratchet: Deadlocked
+// draws textures into the same small rectangles while a level loads and reads each back at once (72 reads of the same 8x8 to
+// 128x128 rectangles in frames 2001-2002 and 5 more at 9553 of his recorded session, PS2_TRACE_DOWNLOADS): each read within 2 frames
+// of the one before got the PREVIOUS texture's bytes, so characters' faces and Vox's broadcast came out as scrambled speckle,
+// only with the drawing thread on (one thread reads every time). A rectangle read twice in a frame holds something new each time.
+constexpr std::uint64_t kSteadyFrames = 2;
 
 std::mutex g_cache_mutex;
 std::vector<CachedDownload> g_download_cache;
@@ -341,7 +356,7 @@ void feed_image(const std::uint8_t *data, std::size_t bytes) {
 #ifdef PS2_GPU
     if (gpu_on() && (g_state.trxdir & 3u) == 0) gpu::image_data(data, bytes);
 #endif
-    if (!cpu_raster()) return;
+    if (!cpu_side()) return;  // (ours) g_mirror
     if (!g_transfer.active || (g_state.trxdir & 3u) != 0) return;
     const std::uint32_t psm = static_cast<std::uint32_t>(g_state.bitbltbuf >> 56) & 0x3Fu;
     const std::uint32_t bits = bits_per_pixel(psm);
@@ -406,13 +421,16 @@ void load_clut(std::uint64_t tex0) {
                      skipped ? "skipped" : "loaded");
     if (skipped) return;
     const std::uint32_t psm = static_cast<std::uint32_t>(tex0 >> 20) & 0x3Fu;
-    const std::uint32_t cpsm = static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;
+    // (ours, 2026-12-01, KH session) CPSM 1 (CT24) is loaded as CT32, all four bytes: KH's boot logos (PSMT4, CT24 palette, ABE, TEXA 0)
+    // show on a PS2, so the stored alpha is kept; through the 24-bit reader it was 0 and the logos were invisible (gpu.cpp load_clut too).
+    const std::uint32_t cpsm_field = static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;
+    const std::uint32_t cpsm = cpsm_field == PSMCT24 ? PSMCT32 : cpsm_field;
     const std::uint32_t csm = static_cast<std::uint32_t>(tex0 >> 55) & 1u;
     const std::uint32_t csa = static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu;
 #ifdef PS2_GPU
     if (gpu_on()) gpu::load_clut(tex0, g_state.texclut);
 #endif
-    if (!cpu_raster()) return;
+    if (!cpu_side()) return;  // (ours) g_mirror
     const bool eight = psm == PSMT8 || psm == PSMT8H;
     const std::uint32_t entries = eight ? 256u : 16u;
     const std::uint32_t texclut = static_cast<std::uint32_t>(g_state.texclut);
@@ -804,6 +822,7 @@ void transfer(const State &s, std::uint64_t dir) {
 #ifdef PS2_GPU
             if (gpu_on()) gpu::draw(s, s.queue, needed);
 #endif
+            if (g_draw_tap) [[unlikely]] g_draw_tap->draw(s, s.queue, needed);  // (ours) gs.hpp DrawTap
         }
         ++g_primitives;
     }
@@ -947,7 +966,7 @@ void write(std::uint32_t reg, std::uint64_t value) {
         }
 #endif
         if ((value & 3u) == 0) g_transfer.active = true;
-        else if ((value & 3u) == 2) { if (cpu_raster()) local_copy(); }
+        else if ((value & 3u) == 2) { if (cpu_side()) local_copy(); }  // (ours) g_mirror
         else if ((value & 3u) == 1) g_transfer.active = true;
         break;
     case 0x54:
@@ -1553,7 +1572,14 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
     if (!depth) {
         std::lock_guard lock(g_cache_mutex);
         const auto it = std::find_if(g_download_cache.begin(), g_download_cache.end(), [&](const CachedDownload &c) { return c.key == key; });
-        if (it != g_download_cache.end() && it->data.size() == bytes && frames_run() - it->frame <= kCacheFrames) {
+        bool steady = false;
+        if (it != g_download_cache.end()) {
+            const std::uint64_t now = frames_run();
+            it->streak = it->asked != now && now - it->asked == 1 ? it->streak + 1 : 0;
+            it->asked = now;
+            steady = it->streak >= kSteadyFrames;
+        }
+        if (steady && it->data.size() == bytes && frames_run() - it->frame <= kCacheFrames) {
             std::memcpy(data, it->data.data(), bytes);
             it->used = ++g_cache_clock;
             it->frame = frames_run();
@@ -1730,6 +1756,7 @@ void vblank(bool start) {
         if (queue::active()) queue::post(queue::kVblank, static_cast<std::uint32_t>(frame_count()), 0, nullptr, 0);
         else {
             trace::frame_start(frame_count());
+            if (g_draw_tap) [[unlikely]] g_draw_tap->frame(frame_count());  // (ours) gs.hpp DrawTap
 #ifdef PS2_GPU
             if (gpu_on()) gpu::flush();
 #endif
@@ -1912,6 +1939,9 @@ void post_present() {
     ++g_posted_presents;
     queue::stats_vblank(static_cast<std::uint32_t>(frame_count()), g_posted_presents - g_presented.load(), kernel::pace_pictures(),
                         kernel::pace_refreshes(), kernel::pace_copies());   // PS2_WAIT_STATS only
+    // (ours, 2026-11-30 overnight) the lag debugger's "wait-draw": before, this wait was counted as "ee" (a window run's ee was ~10 ms
+    // higher than headless for that reason alone)
+    lag::Scope lag_scope(lag::kWaitDraw);
     for (std::uint32_t done = g_presented.load(); g_posted_presents - done > 2; done = g_presented.load()) queue::wait(g_presented, done, queue::Wait::Present);
 }
 
@@ -1949,6 +1979,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         case queue::kSoftReset: soft_reset(); break;
         case queue::kVblank:
             trace::frame_start(h.arg0);
+            if (g_draw_tap) [[unlikely]] g_draw_tap->frame(h.arg0);  // (ours) gs.hpp DrawTap
 #ifdef PS2_GPU
             if (gpu_on()) gpu::flush();
 #endif
@@ -1959,6 +1990,7 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
             g_present_frame = h.arg0;
             on_present(regs);
             presented = true;
+            lag::side_frame_end(h.arg0);  // (ours) the drawing thread's own parts per picture (PS2_LAG)
             break;
         }
         case queue::kState: serve_state(payload); break;

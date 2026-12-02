@@ -76,6 +76,8 @@ else()
         runtime/src/interp.cpp
         recomp/r5900.cpp
         runtime/src/system.cpp
+        runtime/src/kh_scene.cpp
+        runtime/src/lag.cpp
         runtime/src/kernel.cpp
         runtime/src/hw.cpp
         runtime/src/cop.cpp
@@ -231,6 +233,16 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
     add_custom_command(OUTPUT "${PS2_BLIT_WGSL}"
         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/blit.wgsl -DOUT=${PS2_BLIT_WGSL} -DNAME=kBlitShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
         DEPENDS runtime/src/gs/gpu/blit.wgsl cmake/embed.cmake)
+    # (ours, 2026-11-30) Reignited's visual passes (runtime/src/gs/gpu/reignited.*): nothing runs unless its setting is on.
+    set(PS2_REIGNITED_WGSL "${CMAKE_BINARY_DIR}/reignited_wgsl.cpp")
+    add_custom_command(OUTPUT "${PS2_REIGNITED_WGSL}"
+        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/reignited.wgsl -DOUT=${PS2_REIGNITED_WGSL} -DNAME=kReignitedShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+        DEPENDS runtime/src/gs/gpu/reignited.wgsl cmake/embed.cmake)
+    # (ours, 2026-11-30 night) Reignited 3D (runtime/src/gs/gpu/r3d.*): light on the real 3D scene; nothing runs unless PS2_R3D is set.
+    set(PS2_R3D_WGSL "${CMAKE_BINARY_DIR}/r3d_wgsl.cpp")
+    add_custom_command(OUTPUT "${PS2_R3D_WGSL}"
+        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/gpu/r3d.wgsl -DOUT=${PS2_R3D_WGSL} -DNAME=kR3dShader -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
+        DEPENDS runtime/src/gs/gpu/r3d.wgsl cmake/embed.cmake)
     # The experimental hardware drawing path (hwdraw*, hwcache*, hwstat*): off unless PS2_GPU_HW=1 is set. The browser build
     # compiles the three files as empty stubs and embeds none of its shaders.
     set(PS2_HW_SOURCES runtime/src/gs/gpu/hwdraw.cpp runtime/src/gs/gpu/hwstat.cpp runtime/src/gs/gpu/hwcache.cpp)
@@ -250,7 +262,9 @@ if(EMSCRIPTEN OR EXISTS "${PS2_WGPU_DIR}/lib/libwgpu_native.a")
         list(APPEND PS2_HW_SOURCES "${PS2_HW_WGSL}" "${PS2_HW_SYNC_WGSL}" "${PS2_CACHE_WGSL}")
     endif()
     if(NOT PS2_PREBUILT)
-        target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/tiles.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" ${PS2_HW_SOURCES})
+        target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/gpu.cpp runtime/src/gs/gpu/tiles.cpp "${PS2_GS_WGSL}" "${PS2_BLIT_WGSL}" ${PS2_HW_SOURCES}
+            runtime/src/gs/gpu/reignited.cpp runtime/src/gs/gpu/reignited_menu.cpp "${PS2_REIGNITED_WGSL}"
+            runtime/src/gs/gpu/r3d.cpp "${PS2_R3D_WGSL}" runtime/src/gs/gpu/reflex.cpp)
     endif()
     target_compile_definitions(ps2runtime ${PS2_API} PS2_GPU)
     if(EMSCRIPTEN)
@@ -678,6 +692,21 @@ if(PS2_GENERATED)
 
     add_executable(ps2run host/main.cpp host/crash.cpp host/switch_file.cpp)  # crash.cpp: the lines a crash writes to the log; switch_file.cpp: switches.txt
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
+    # (ours, 2026-11-30) HIS RING GATE BUILD (a build folder of its own, build/native-ffx-rg): the bridge to his Minecraft mod, compiled in
+    # only here. The release build (OFF, the default) contains none of it (host/ringgate says what each part does).
+    # (2026-12-01, hub session) the game switcher "like a demo disc" (projects/hub/DESIGN.md): other ports as DLL modules shown in this window.
+    # OFF by default: his normal exes do not have it. host/guest.cpp, hooks in host/window.cpp behind PS2_GUEST_GAMES.
+    option(PS2_GUEST_GAMES "game switcher: other ports as DLL modules in this window (hub session)" OFF)
+    if(PS2_GUEST_GAMES AND WIN32)
+        target_sources(ps2run PRIVATE host/guest.cpp)
+        target_compile_definitions(ps2run PRIVATE PS2_GUEST_GAMES)
+    endif()
+    option(PS2_RINGGATE "Ring Gate build: PINE remote port and the picture feed for his Minecraft mod (private build only)" OFF)
+    if(PS2_RINGGATE AND WIN32)
+        target_sources(ps2run PRIVATE host/ringgate/pine.cpp host/ringgate/feed.cpp host/ringgate/audio.cpp host/gore/gore.cpp host/ffxmenu/ffxmenu.cpp)  # gore.cpp: (ours, 2026-11-30, FFX gore); ffxmenu.cpp: (ours, 2026-12-01) his Mods entry in FFX main menu
+        target_compile_definitions(ps2run PRIVATE PS2_RINGGATE)
+        target_link_libraries(ps2run PRIVATE ws2_32)
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         target_sources(ps2run PRIVATE host/profile.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)

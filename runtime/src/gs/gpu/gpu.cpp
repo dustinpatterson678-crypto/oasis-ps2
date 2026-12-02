@@ -1,6 +1,8 @@
+#include "ps2/lag.hpp"  // (ours) the lag debugger
 #include "gpu.hpp"
 #include "hwdraw.hpp"
 #include "overlay.hpp"
+#include "reflex.hpp"  // (ours, 2026-12-01) NVIDIA Reflex
 #include "setup.hpp"
 #include "tiles.hpp"
 #include "ps2/hitch.hpp"
@@ -39,6 +41,8 @@
 #endif
 
 #include "trusted.hpp"
+#include "reignited.hpp"  // (ours) Reignited's visual passes
+#include "r3d.hpp"  // (ours, 2026-11-30 night) Reignited 3D: light on the real 3D scene
 #include "hwcache.hpp"
 #include "hwstat.hpp"
 
@@ -92,6 +96,13 @@ WGPURenderPipeline g_blit_ref = nullptr;
 WGPUBindGroupLayout g_blit_layout = nullptr;
 WGPUBindGroup g_blit_group = nullptr;
 WGPUBuffer g_blit_params = nullptr;
+// (ours, 2026-12-01) NVIDIA Image Scaling (video option bit 3): a compute pass (blit.wgsl "nis") before the present pass writes the enlarged
+// picture into g_nis_buf (the window's picture area); the present pass then copies it 1:1 (g_nis_copy_group, soft look, no enlarging).
+WGPUComputePipeline g_nis = nullptr;
+WGPUBindGroupLayout g_nis_layout = nullptr;
+WGPUBuffer g_nis_buf = nullptr, g_nis_copy_params = nullptr, g_nis_scratch = nullptr;
+std::uint64_t g_nis_bytes = 0;
+WGPUBindGroup g_nis_group = nullptr, g_nis_copy_group = nullptr;
 DisplaySource g_last_src = {};
 // The overlay (overlay.hpp): the quick menu's panel, drawn over the game's picture in the present pass with alpha blending. Its pixels
 // sit in a storage buffer like everything else here (no texture: the same code on every backend and in the browser build).
@@ -519,6 +530,12 @@ struct SetupCache {
     std::uint32_t flags = 0;
     std::uint64_t key = 0;
     Range tex;
+    // (ours, 2026-11-30) The memory of each mip level on its own (levels[0] the base), when mip_top: tex above is their union, which for
+    // a texture at block 0 with levels far up spans everything between, the frame and the depth buffer included. Deadlocked's level
+    // textures (PSMT8 at 0, levels near 0x2D6400) cut EVERY shape into a batch of its own that way (11,144 of 11,230 batches a frame,
+    // each with a snapshot), 7 fps; the cut and the snapshot reads now test the levels one by one.
+    Range levels[8];
+    std::uint32_t nlevels = 0;
     int route = 0;  // hw::live_route of this setup: 0 painter, 1 card, 2 either
     int look = -1;  // hw::live_look of this setup
     bool waits = false;  // routed to the painter only because a pipeline was still being made: ask again when one finishes
@@ -542,6 +559,34 @@ bool uploads_overlap(const PreOp &a, const PreOp &b) {
 // Uploads and CLUT loads run before the pending primitive batch unless they touch memory it reads or writes.
 std::vector<PreOp> g_pre;
 std::vector<Range> g_batch_reads;
+// (ours, 2026-11-30 overnight) the read ranges met in the current batch, exactly as met: a small open-addressing table, emptied by a new
+// generation when the batch starts (note_read in draw()). Only a speed-up of the containment scan; full (8 probes) = scan as before.
+struct ReadSeen {
+    std::uint64_t lo, hi;
+    std::uint32_t gen;
+};
+ReadSeen g_read_seen[4096];
+std::uint32_t g_read_gen = 1;
+void batch_reads_reset() {
+    if (++g_read_gen == 0) {
+        std::fill(std::begin(g_read_seen), std::end(g_read_seen), ReadSeen{0, 0, 0});
+        g_read_gen = 1;
+    }
+}
+// true: r was met before in this batch; false: it is new (and is now remembered, when there is room)
+bool batch_read_seen(const Range &r) {
+    std::uint64_t h = (r.lo * 0x9E3779B97F4A7C15ull) ^ (r.hi * 0xC2B2AE3D27D4EB4Full);
+    h ^= h >> 29;
+    for (int probe = 0; probe < 8; ++probe) {
+        ReadSeen &s = g_read_seen[(h + static_cast<std::uint64_t>(probe)) & 4095u];
+        if (s.gen != g_read_gen) {
+            s = ReadSeen{r.lo, r.hi, g_read_gen};
+            return false;
+        }
+        if (s.lo == r.lo && s.hi == r.hi) return true;
+    }
+    return false;
+}
 
 // The words of graphics memory that the sprites of the open batch write, one bit per 32-bit word. The page and box tests that cut a batch
 // before a shape that reads what the batch draws are all that most shapes need, but a sprite that reads memory in another layout than the frame (Metal
@@ -2700,6 +2745,7 @@ void plan_decodes(std::uint32_t prims) {
 // from the first to the last word that both touch (follows upstream 883d903).
 std::uint32_t mip_top_of(const std::uint32_t *mip);
 Range mip_range(const std::uint32_t *setup, const std::uint32_t *mip, std::uint32_t top);
+std::uint32_t mip_levels(const std::uint32_t *setup, const std::uint32_t *mip, std::uint32_t top, Range *out);
 
 std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32_t &hi, std::uint32_t &stride, std::uint32_t &run) {
     Batch &b = g_batch;
@@ -2868,6 +2914,7 @@ void reset_batch() {
     b.any_mip = false;
     b.setup_serial = 0;
     g_batch_reads.clear();
+    batch_reads_reset();  // (ours) note_read's table of the ranges met in this batch
     b.key = ~0ull;
     b.minx = b.miny = 1 << 30;
     b.maxx = b.maxy = -1;
@@ -3121,6 +3168,7 @@ void emit_pre() {
 }
 
 void emit_all() {
+    lag::count(0);
     emit_pre();
     flush_batch();
 }
@@ -3154,7 +3202,17 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
             // The ring cannot evict its oldest entry while the pending submit reads it. A texture drawn every frame
             // is read again before the next insert, so without a submit here the cache would take nothing new
             // once it wraps, and every upload from then on goes through the per-submit buffer.
-            if (!cached && !g_cache_ring.empty() && g_cache_ring.front().used == g_serial) {
+            // (ours, 2026-11-30) at most 2 of these submits a frame: Deadlocked's FMVs upload each picture as 832 macroblocks of 1 KiB
+            // (16x16, a BITBLT each); in the first ~20 frames of a video the blocks repeat (fade-in), so each was "seen twice", the
+            // ring was full of this frame's blocks and every block forced a submit: 500-830 submits a frame, 45-180 ms a frame
+            // (lag debugger, the cutscene at 7402-7422, counted as "ee"; host profile: D3D12 submit/Reset/create_buffer). Past the cap
+            // a block goes through the per-submit buffer as an unseen one does: the same bytes reach the GS either way.
+            static std::uint64_t forced_frame = ~0ull;
+            static std::uint32_t forced = 0;
+            static const std::uint32_t cap = std::getenv("PS2_UPLOAD_CAP") ? static_cast<std::uint32_t>(std::atoi(std::getenv("PS2_UPLOAD_CAP"))) : 2u;   // (ours) PS2_UPLOAD_CAP=0: no cap
+            if (forced_frame != frame_count()) forced_frame = frame_count(), forced = 0;
+            if (!cached && !g_cache_ring.empty() && g_cache_ring.front().used == g_serial && (cap == 0 || forced < cap)) {
+                ++forced;
                 emit_all();
                 submit(nullptr);
                 cached = cache_insert(key, bytes, n, offset);
@@ -3236,6 +3294,7 @@ void on_error(WGPUDevice const *, WGPUErrorType type, WGPUStringView message, vo
 }
 
 void pump() {
+    lag::Scope lag_scope(lag::kGpuWait);
 #ifdef __EMSCRIPTEN__
     browser_yield();
     wgpuInstanceProcessEvents(g_instance);
@@ -3357,6 +3416,9 @@ WGPUBuffer make_buffer(std::uint64_t size, WGPUBufferUsage usage) {
     return wgpuDeviceCreateBuffer(g_device, &d);
 }
 
+// (ours) what Reignited's passes need of this file (reignited.hpp): taken at every use, so a resolution change is followed
+reignited::Device reignited_device() { return reignited::Device{g_device, g_queue, g_vram, g_tables, g_scratch, g_scale, g_timestamps}; }
+
 WGPUBindGroup make_group(WGPUBuffer params, WGPUBuffer data) {
     WGPUBindGroupEntry e[8] = {};
     WGPUBuffer buffers[8] = {g_vram, g_tables, params, data, g_clut, g_scratch, g_cache, g_decoded};
@@ -3413,7 +3475,56 @@ void ensure_capacity() {
 
 // The picture onto the window's texture: the blit (blit.wgsl) and the overlay panel, one render pass. With `pipeline` (PS2_BLIT_CHECK)
 // that present pass instead of g_blit, and no overlay.
+// (ours, 2026-12-01) NIS's output buffer and bind groups for a picture area of `bytes`, made again when it grows or g_scratch was remade.
+bool nis_ready(std::uint64_t bytes) {
+    if (!g_nis || !g_nis_copy_params || !g_blit_layout) return false;
+    if (g_nis_buf && g_nis_bytes >= bytes && g_nis_scratch == g_scratch) return true;
+    if (g_nis_group) wgpuBindGroupRelease(g_nis_group), g_nis_group = nullptr;
+    if (g_nis_copy_group) wgpuBindGroupRelease(g_nis_copy_group), g_nis_copy_group = nullptr;
+    if (g_nis_buf && g_nis_bytes < bytes) wgpuBufferRelease(g_nis_buf), g_nis_buf = nullptr;
+    if (!g_nis_buf) g_nis_buf = make_buffer(bytes, WGPUBufferUsage_Storage), g_nis_bytes = bytes;
+    WGPUBindGroupEntry be[3] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+    be[0].binding = 0, be[0].buffer = g_scratch, be[0].size = WGPU_WHOLE_SIZE;
+    be[1].binding = 1, be[1].buffer = g_blit_params, be[1].size = 32;
+    be[2].binding = 2, be[2].buffer = g_nis_buf, be[2].size = WGPU_WHOLE_SIZE;
+    WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bd.layout = g_nis_layout, bd.entryCount = 3, bd.entries = be;
+    g_nis_group = wgpuDeviceCreateBindGroup(g_device, &bd);
+    be[0].buffer = g_nis_buf;
+    be[1].buffer = g_nis_copy_params;
+    bd.layout = g_blit_layout, bd.entryCount = 2;
+    g_nis_copy_group = wgpuDeviceCreateBindGroup(g_device, &bd);
+    g_nis_scratch = g_scratch;
+    return g_nis_group && g_nis_copy_group;
+}
+
 void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPassTimestampWrites *timestamps, WGPURenderPipeline pipeline = nullptr) {
+    const float w = static_cast<float>(g_surface_width), h = static_cast<float>(g_surface_height);
+    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float vw = std::min(w, h * aspect), vh = vw / aspect;
+    // NIS (video option bit 3) when the window's picture area is larger than the picture: the compute pass, then a 1:1 copy below
+    const std::uint32_t ow = static_cast<std::uint32_t>(vw), oh = static_cast<std::uint32_t>(vh);
+    const bool nis = !pipeline && (ps2::video_options() & 8u) && post::g_blit[0] && post::g_blit[0] < ow && post::g_blit[1] < oh &&
+                     nis_ready(static_cast<std::uint64_t>(ow) * oh * 4);
+    WGPUPassTimestampWrites compute_ts = WGPU_PASS_TIMESTAMP_WRITES_INIT, render_ts = WGPU_PASS_TIMESTAMP_WRITES_INIT;
+    if (nis) {
+        const std::uint32_t copy[8] = {ow, oh, 0u, 0u, 0u, ow, oh, 2u};  // soft look at 1:1: each window pixel is its own NIS pixel
+        wgpuQueueWriteBuffer(g_queue, g_nis_copy_params, 0, copy, sizeof copy);
+        WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+        if (timestamps) {  // a profiled present: the time from the start of NIS to the end of the copy
+            compute_ts = *timestamps;
+            compute_ts.endOfPassWriteIndex = WGPU_QUERY_SET_INDEX_UNDEFINED;
+            render_ts = *timestamps;
+            render_ts.beginningOfPassWriteIndex = WGPU_QUERY_SET_INDEX_UNDEFINED;
+            cd.timestampWrites = &compute_ts;
+        }
+        WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, &cd);
+        wgpuComputePassEncoderSetPipeline(cp, g_nis);
+        wgpuComputePassEncoderSetBindGroup(cp, 0, g_nis_group, 0, nullptr);
+        wgpuComputePassEncoderDispatchWorkgroups(cp, (ow + 31) / 32, (oh + 23) / 24, 1);
+        wgpuComputePassEncoderEnd(cp);
+        wgpuComputePassEncoderRelease(cp);
+    }
     WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     color.view = view;
     color.loadOp = WGPULoadOp_Clear;
@@ -3422,14 +3533,12 @@ void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPass
     WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     rd.colorAttachmentCount = 1;
     rd.colorAttachments = &color;
-    rd.timestampWrites = timestamps;
+    rd.timestampWrites = nis && timestamps ? &render_ts : timestamps;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
-    const float w = static_cast<float>(g_surface_width), h = static_cast<float>(g_surface_height);
-    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
-    const float vw = std::min(w, h * aspect), vh = vw / aspect;
-    wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
+    if (nis) wgpuRenderPassEncoderSetViewport(rp, std::floor((w - vw) * 0.5f), std::floor((h - vh) * 0.5f), static_cast<float>(ow), static_cast<float>(oh), 0.0f, 1.0f);
+    else wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
     wgpuRenderPassEncoderSetPipeline(rp, pipeline ? pipeline : g_blit);
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, nis ? g_nis_copy_group : g_blit_group, 0, nullptr);
     wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
     if (!pipeline && g_overlay.on && g_overlay.group && g_surface_width && g_surface_height) {
         // the panel's own rectangle, cut to the window (a window made smaller than the panel shows its top left part)
@@ -3541,6 +3650,8 @@ void profile_submit(WGPUTextureView present_view) {
         wgpuComputePassEncoderEnd(pass);
         wgpuComputePassEncoderRelease(pass);
     }
+    r3d::encode(enc, g_device, g_queue, g_scratch);  // (ours) Reignited 3D lights the picture first (nothing when off)
+    reignited::encode(enc, reignited_device());  // (ours) Reignited's passes on the picture just displayed; nothing when off
     const std::uint32_t timed = n + (present_view && n < kMax ? 1u : 0u);
     if (timed > n) {
         WGPUPassTimestampWrites writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
@@ -3731,6 +3842,8 @@ void submit(WGPUTextureView present_view = nullptr) {
         wgpuCommandEncoderResolveQuerySet(enc, g_queries, 0, 2, g_query_resolve, 0);
         wgpuCommandEncoderCopyBufferToBuffer(enc, g_query_resolve, 0, g_query_read, 0, 16);
     }
+    r3d::encode(enc, g_device, g_queue, g_scratch);  // (ours) Reignited 3D lights the picture first (nothing when off)
+    reignited::encode(enc, reignited_device());  // (ours) Reignited's passes on the picture just displayed; nothing when off
     if (present_view) {
         wt::Scope s(wt::kRenderPass);
         encode_present(enc, present_view, nullptr);
@@ -4397,6 +4510,17 @@ std::uint32_t make_mip(const State &st, std::uint64_t attr, std::uint32_t *m) {
 }
 
 // The bytes the mip levels 1 to `top` of a setup span (the base texture is cache.tex, the region of setup words 12 to 14).
+// (ours) mip_range level by level: out[0] is level 1. Returns how many.
+std::uint32_t mip_levels(const std::uint32_t *setup, const std::uint32_t *mip, std::uint32_t top, Range *out) {
+    const std::uint32_t tw = setup[15] & 0xFFu, th = setup[15] >> 8;
+    for (std::uint32_t n = 1; n <= top; ++n) {
+        const std::uint32_t lw = tw > n ? tw - n : 0u, lh = th > n ? th - n : 0u;
+        const int w = std::max(1 << lw, static_cast<int>((setup[18] >> 16) >> n) + 1), h = std::max(1 << lh, static_cast<int>((setup[19] >> 16) >> n) + 1);
+        out[n - 1] = region(mip[n] & 0x3FFFu, (mip[n] >> 14) & 0x3Fu, setup[14], 0, 0, w - 1, h - 1);
+    }
+    return top;
+}
+
 Range mip_range(const std::uint32_t *setup, const std::uint32_t *mip, std::uint32_t top) {
     Range r;
     const std::uint32_t tw = setup[15] & 0xFFu, th = setup[15] >> 8;
@@ -4700,6 +4824,7 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
     }
     WGPUInstanceDescriptor id = WGPU_INSTANCE_DESCRIPTOR_INIT;
     id.nextInChain = &extras.chain;
+    ps2::reflex::catch_device_creation();  // (ours, 2026-12-01) Reflex needs the Direct3D 12 device: noted as wgpu makes it (reflex.cpp)
     g_instance = wgpuCreateInstance(&id);
 #endif
     if (!g_instance) {
@@ -4780,6 +4905,7 @@ static bool open_backend([[maybe_unused]] std::uint32_t backends, const char *na
     g_adapter = adapter;
     // The requested backend mask may include DX12 even when wgpu selects Metal or Vulkan.
     g_dx12_compiler = selected_dx12 ? (dxc_dll.empty() ? "FXC" : "DXC") : nullptr;
+    if (selected_dx12) ps2::reflex::device_ready();  // (ours, 2026-12-01) NVIDIA Reflex: the device just made is the one it works with (reflex.cpp)
     return true;
 }
 
@@ -4817,8 +4943,10 @@ bool init(Mode m) {
         if (hw::enabled()) {  // PS2_GPU_HW=1: on the one Windows laptop tried the card path ran faster on Vulkan while the painter is faster on Direct3D 12; PS2_GPU_BACKEND still wins.
             order.push_back({WGPUInstanceBackend_Vulkan, "Vulkan"});
             order.push_back({WGPUInstanceBackend_DX12, "Direct3D 12"});
-        } else
-        {
+        } else {
+            // (ours, 2026-11-30 overnight) also measured on an RTX 3060 (Deadlocked gameplay at 4x, frames 10400-10404 GPU-timed, quiet
+            // machine, 3 interleaved rounds, same pictures): Direct3D 12 25.1-26.3 ms a frame, Vulkan 25.0-32.9 (slower on average and
+            // less steady). So Direct3D 12 stays first there too.
             order.push_back({WGPUInstanceBackend_DX12, "Direct3D 12"});
             order.push_back({WGPUInstanceBackend_Vulkan, "Vulkan"});
         }
@@ -4982,8 +5110,13 @@ static bool compile_pipelines() {
     WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
     md.nextInChain = &source.chain;
     // DXC and the other compilers fuse a*b+c differently; with DXC the shader spells the fused sums out (EXPLICIT_FMA in gs.wgsl).
-    const bool explicit_fma = g_dx12_compiler && std::strcmp(g_dx12_compiler, "DXC") == 0 && os::env("PS2_EXPLICIT_FMA") != "0";
-    if (explicit_fma) std::fprintf(stderr, "[gpu] shader sums written as fma() (DXC)\n");
+    // (ours, 2026-11-30 overnight) NVIDIA's Vulkan driver fuses them differently again: on an RTX 3060, Vulkan without the spelled-out
+    // sums drew 1 of 32 Deadlocked gameplay pictures differently at 1x (17 bytes) and 29 of 32 at 4x (9-36 bytes each: one column of
+    // samples on a console-pixel boundary, an edge decided the other way). With the same fma() spelling as DXC both APIs do the
+    // same arithmetic, so the picture no longer depends on the API (checked: 32 of 32 pictures at 4x byte-identical to Direct3D 12).
+    const bool nvidia_vulkan = !g_dx12_compiler && g_vendor_id == 0x10DEu;
+    const bool explicit_fma = ((g_dx12_compiler && std::strcmp(g_dx12_compiler, "DXC") == 0) || nvidia_vulkan) && os::env("PS2_EXPLICIT_FMA") != "0";
+    if (explicit_fma) std::fprintf(stderr, "[gpu] shader sums written as fma() (%s)\n", nvidia_vulkan ? "Vulkan on NVIDIA" : "DXC");
     const auto compile_start = std::chrono::steady_clock::now();
 #ifdef __EMSCRIPTEN__
     WGPUShaderModule module = wgpuDeviceCreateShaderModule(g_device, &md);
@@ -5108,11 +5241,15 @@ static bool compile_pipelines() {
 }
 
 void draw(const State &st, const Vertex *v, int count) {
+    lag::Scope lag_scope(lag::kGsDraw);
+    lag::count(3);
     if (g_image.active && !g_image.pending.empty()) flush_image();
     std::uint64_t attr = st.prim;
     if (!(st.prmodecont & 1u)) attr = (st.prim & 7u) | (st.prmode & ~7ull);
     const std::uint32_t prim = static_cast<std::uint32_t>(st.prim) & 7u;
     const Context &c = st.ctx[(attr >> 9) & 1u];
+    if (reignited::g_track) [[unlikely]] reignited::note_draw(c);  // (ours) which depth buffer the 3D drew into; off: one flag test
+    if (r3d::g_on) [[unlikely]] r3d::note(st, v, count);  // (ours) Reignited 3D keeps the frame's 3D triangles; off: one flag test
     SetupCache &cache = g_setup_cache;
     if (cache.generation != g_setup_generation || cache.attr != attr || cache.clut != g_clut_slot
         || (cache.waits && hw::live_ready_changed(cache.ready_seen))
@@ -5129,11 +5266,21 @@ void draw(const State &st, const Vertex *v, int count) {
         cache.key = static_cast<std::uint64_t>(w[1]) | (static_cast<std::uint64_t>(w[2]) << 14) | (static_cast<std::uint64_t>(w[3]) << 20) |
                     (static_cast<std::uint64_t>(w[5]) << 26) | (static_cast<std::uint64_t>(w[6]) << 40);
         cache.mip_top = make_mip(st, attr, cache.mip);
+        // (ours, 2026-11-30) the card path samples the base texture only (hwdraw.wgsl has no mipmap levels): a shape that reads levels goes to
+        // the painter. Deadlocked's level textures are PSMT8 with levels (base at block 0, levels near 0x2D6400); routed to the card they
+        // came out as speckle on everything far away (PS2_GPU_HW=1, frame 10300: 82,041 bytes off by >16; sending all PSMT8 to the painter
+        // left 6; the palette shortcut, decode route, reordering, pass merging, staging all ruled out with hwbis*.sh).
+        if (cache.mip_top && cache.route != 0) cache.route = 0, cache.waits = false;
         if (cache.flags & 2u) {
             const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
             const int tex_w = std::max(1 << tw, static_cast<int>(w[18] >> 16) + 1), tex_h = std::max(1 << th, static_cast<int>(w[19] >> 16) + 1);
             cache.tex = region(w[12], w[13], w[14], 0, 0, tex_w - 1, tex_h - 1);
+            cache.nlevels = 0;
             if (cache.mip_top) {  // the other levels are read too: uploads, palette loads and the cuts below must see their memory as well
+                // (ours) PS2_GS_MIP_UNION=1: the old union test (regression hunt, 2026-11-30: every speedup switchable)
+                static const bool union_only = std::getenv("PS2_GS_MIP_UNION") != nullptr;
+                cache.levels[0] = cache.tex;
+                if (!union_only) cache.nlevels = 1 + mip_levels(w, cache.mip, std::min<std::uint32_t>(cache.mip_top, 7u), cache.levels + 1);
                 const Range levels = mip_range(w, cache.mip, cache.mip_top);
                 cache.tex.add(levels.lo, levels.hi);
             }
@@ -5257,11 +5404,16 @@ void draw(const State &st, const Vertex *v, int count) {
             const bool fb_untouched = upper_byte && b.fpsm == PSMCT24;
             const auto written = [&](const Range &t) { return (!fb_untouched && t.overlaps(b.fb_range.lo, b.fb_range.hi)) || (b.zwrite && !z_untouched && t.overlaps(b.z_range.lo, b.z_range.hi)); };
             int rect[4];
-            if (written(tex) && cache.mip_top) {
+            bool upper_written = false;  // a level above the base was drawn on in this batch (ours: per level, see SetupCache::levels)
+            for (std::uint32_t n = 1; n < cache.nlevels; ++n) upper_written = upper_written || written(cache.levels[n]);
+            if (cache.mip_top && (cache.nlevels ? upper_written : written(tex))) {
                 // The rectangle and word-set tests below know only the base level: a shape that reads other levels too is cut off whenever any level was drawn on.
+                if (g_batch_log_frame > 1 && frame_count() == g_batch_log_frame)  // (ours, 2026-11-30: which branch cuts Deadlocked's batches)
+                    std::fprintf(stderr, "[why-mip] tex %08X-%08X fb %08X-%08X z %08X-%08X zwrite %d tbp %u tpsm %u\n", tex.lo, tex.hi, b.fb_range.lo, b.fb_range.hi,
+                                 b.z_range.lo, b.z_range.hi, b.zwrite ? 1 : 0, setup[12], setup[14]);
                 g_why = kWhyTexel;
                 emit_all();
-            } else if (written(tex)) {
+            } else if (cache.nlevels ? written(cache.levels[0]) : written(tex)) {
                 // The tests below are page and box tests. A sprite that reads the memory of the frame in another layout (indices of 8 bits read as the pixels of 32 bits, a
                 // texture window with wrap mode 3) is cut off by them although it often touches no word that an earlier shape wrote: exact_clear looks at the words.
                 const bool exact_ok = prim == 6 && !shares_frame(setup, b);
@@ -5271,6 +5423,9 @@ void draw(const State &st, const Vertex *v, int count) {
                 };
                 if (!texel_rect(setup, v, count, prim, fst, rect)) {
                     if (!exact_ok || !exact_join()) {
+                        if (g_batch_log_frame > 1 && frame_count() == g_batch_log_frame)
+                            std::fprintf(stderr, "[why-norect] tex %08X-%08X fb %08X-%08X z %08X-%08X zwrite %d tbp %u tpsm %u prim %u\n", tex.lo, tex.hi, b.fb_range.lo,
+                                         b.fb_range.hi, b.z_range.lo, b.z_range.hi, b.zwrite ? 1 : 0, setup[12], setup[14], prim);
                         g_why = kWhyTexel;
                         emit_all();
                     }
@@ -5341,16 +5496,36 @@ void draw(const State &st, const Vertex *v, int count) {
     }
     if (cache.mip[0]) ++(cache.mip_top ? g_mip_shapes : g_filter_shapes);
     if (flags & 2u) {
-        if (g_batch_reads.empty() || g_batch_reads.back().lo != tex.lo || g_batch_reads.back().hi != tex.hi) {
-            bool known = false;
-            for (const Range &t : g_batch_reads) known = known || (t.lo <= tex.lo && tex.hi <= t.hi);
-            if (!known) g_batch_reads.push_back(tex);
-        }
+        const auto note_read = [](const Range &r) {
+            if (g_batch_reads.empty() || g_batch_reads.back().lo != r.lo || g_batch_reads.back().hi != r.hi) {
+                // (ours, 2026-11-30 overnight) a range seen before in this batch is known at once (an exact match is always contained);
+                // only a new one scans the list. Before, every primitive of a mipmapped texture scanned the whole list for each level
+                // (the "same as the last" shortcut only catches one level): the hottest loop of gpu::draw in prof26.txt. Same pushes.
+                if (batch_read_seen(r)) return;
+                bool known = false;
+                for (const Range &t : g_batch_reads)
+                    if (t.lo <= r.lo && r.hi <= t.hi) {
+                        known = true;
+                        break;
+                    }
+                if (!known) g_batch_reads.push_back(r);
+            }
+        };
+        if (cache.nlevels)  // (ours) level by level: the union would make the snapshot copy (and test) everything between them
+            for (std::uint32_t n = 0; n < cache.nlevels; ++n) note_read(cache.levels[n]);
+        else
+            note_read(tex);
     }
     // Upscaled, a bilinear texture the GS drew itself (a copy of the picture for an effect) holds SCALE x SCALE samples per texel: the
     // shader then filters between those samples instead of between whole texels (kUpscaledSource, sample_upscaled in gs.wgsl). Only
     // the texels this shape reads count: a big texture may reach round to the frame buffer without reading it.
-    if (g_scale > 1 && (flags & 2u) && (flags & 16384u)) {
+    // (ours, 2026-11-30 overnight) and a POINT-sampled TRIANGLE reading a picture the GS drew: gs.wgsl's sample() then reads it on the
+    // picture's own finer grid (fetch_sub). Deadlocked's holo-target shadow is an alpha mask drawn by triangles from the frame itself, with
+    // texture coordinates ~0.6 px off the screen position: read with the output sample's index, samples of one pixel read two texels at
+    // mismatched sub-samples and the mask came out as a dot grid at 4x (faint at 2x, none at 1x). Sprites keep the plain read (their exact
+    // copies snap to texels, shade_at `point`).
+    const bool point_triangle = prim >= 3 && prim <= 5 && !(flags & 16384u);
+    if (g_scale > 1 && (flags & 2u) && ((flags & 16384u) || point_triangle)) {
         int rect[4];
         if (texel_rect(setup, v, count, prim, fst, rect)) {
             const Range used = region(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3]);
@@ -5460,7 +5635,11 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
         submit();
     }
     const std::uint32_t psm = static_cast<std::uint32_t>(tex0 >> 20) & 0x3Fu;
-    const std::uint32_t cpsm = (static_cast<std::uint32_t>(tex0 >> 51) & 0xFu) == 0 ? PSMCT32 : static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;
+    // (ours, 2026-12-01, KH session) a palette with CPSM 1 (CT24) is loaded with all four bytes, as CT32 (the same words in memory): Kingdom
+    // Hearts draws its four boot logos as PSMT4 with a CT24 palette, alpha blending on and TEXA 0, and they show on a PS2, so the hardware
+    // keeps the stored alpha. Read through the 24-bit reader, every entry's alpha was 0 and the logos vanished into the white (21 s of white).
+    const std::uint32_t cpsm_field = static_cast<std::uint32_t>(tex0 >> 51) & 0xFu;
+    const std::uint32_t cpsm = (cpsm_field == 0 || cpsm_field == PSMCT24) ? PSMCT32 : cpsm_field;
     const std::uint32_t next = (g_clut_slot + 1) % kClutSlots;
     const std::uint32_t tc = static_cast<std::uint32_t>(texclut);
     const std::uint32_t cbp = static_cast<std::uint32_t>(tex0 >> 37) & 0x3FFFu, csm = static_cast<std::uint32_t>(tex0 >> 55) & 1u;
@@ -5940,6 +6119,29 @@ bool attach_surface(const SurfaceTarget &target) {
     rd.vertex.entryPoint = view("vs");
     rd.fragment = &fragment;
     g_blit = wgpuDeviceCreateRenderPipeline(g_device, &rd);
+    {  // (ours, 2026-12-01) NIS, the compute entry "nis" of the same module (encode_present runs it when video option bit 3 is on)
+        WGPUBindGroupLayoutEntry ne[3] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+        ne[0].binding = 0, ne[0].visibility = WGPUShaderStage_Compute, ne[0].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        ne[1].binding = 1, ne[1].visibility = WGPUShaderStage_Compute, ne[1].buffer.type = WGPUBufferBindingType_Uniform;
+        ne[2].binding = 2, ne[2].visibility = WGPUShaderStage_Compute, ne[2].buffer.type = WGPUBufferBindingType_Storage;
+        WGPUBindGroupLayoutDescriptor nld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        nld.entryCount = 3;
+        nld.entries = ne;
+        if (g_nis_layout) wgpuBindGroupLayoutRelease(g_nis_layout);
+        g_nis_layout = wgpuDeviceCreateBindGroupLayout(g_device, &nld);
+        WGPUPipelineLayoutDescriptor npld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        npld.bindGroupLayoutCount = 1;
+        npld.bindGroupLayouts = &g_nis_layout;
+        WGPUPipelineLayout nis_layout = wgpuDeviceCreatePipelineLayout(g_device, &npld);
+        WGPUComputePipelineDescriptor cpd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+        cpd.layout = nis_layout;
+        cpd.compute.module = module;
+        cpd.compute.entryPoint = view("nis");
+        g_nis = wgpuDeviceCreateComputePipeline(g_device, &cpd);
+        wgpuPipelineLayoutRelease(nis_layout);
+        if (!g_nis_copy_params) g_nis_copy_params = make_buffer(32, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+        std::fprintf(stderr, "[gpu] NIS compute pass %s\n", g_nis ? "ready (video option bit 3, PS2_NIS=1)" : "NOT made");
+    }
     wgpuShaderModuleRelease(module);
     if (const std::string path = os::env("PS2_BLIT_CHECK"); !path.empty() && !g_blit_ref) {
         std::string ref_text;
@@ -6099,6 +6301,8 @@ void push_display(const DisplaySource &src, std::uint32_t scratch_at, std::uint3
         }
     }
     g_commands.push_back({kDisplay, (src.width * g_scale + 7) / 8, (src.height * g_scale + 7) / 8, param});
+    r3d::frame(src, scratch_at, g_scale, scratch_at != 0);  // (ours) Reignited 3D takes this picture's triangles (nothing when off)
+    reignited::frame(src, scratch_at, g_scale, scratch_at != 0);  // (ours) a field of present() goes to the window; 0 = a picture read back
 }
 
 std::uint32_t display_params(const DisplaySource &src, std::uint32_t scratch_at) {
@@ -6303,17 +6507,22 @@ bool present(const DisplaySource &src) {
     WGPUTextureView target = wgpuTextureCreateView(st.texture, nullptr);
     const auto submit_from = PresentLog::Clock::now();
     ps2::hitch::enter_present_stage("submitting the picture (submit)");
+    const std::uint64_t reflex_frame = ps2::reflex::handed_frame();  // (ours, 2026-12-01) Reflex markers for the frame being drawn
+    ps2::reflex::marker(ps2::reflex::kRenderSubmitStart, reflex_frame);
     post::g_present_texture = st.texture;
     submit(target);
+    ps2::reflex::marker(ps2::reflex::kRenderSubmitEnd, reflex_frame);
     post::g_present_texture = nullptr;
     if (log.on) log.lap(log.submit);
     if (!post::g_presented_async) {  // else the submit thread presents it and releases the texture (post)
 #ifndef __EMSCRIPTEN__
         ps2::hitch::enter_present_stage("presenting the picture (wgpuSurfacePresent)");
+        ps2::reflex::marker(ps2::reflex::kPresentStart, reflex_frame);
         {
             wt::Scope s(wt::kPresent);
             wgpuSurfacePresent(g_surface);
         }
+        ps2::reflex::marker(ps2::reflex::kPresentEnd, reflex_frame);
 #endif
         ps2::hitch::enter_present_stage(nullptr);
         if (log.on) log.lap(log.present);
@@ -6457,6 +6666,119 @@ void set_overlay(const std::uint32_t *rgba, std::uint32_t width, std::uint32_t h
     g_overlay.width = width;
     g_overlay.height = height;
     g_overlay.on = g_overlay.group != nullptr;
+}
+
+// (ours, 2026-12-01) ANOTHER GAME'S PICTURE in this window (overlay.hpp present_guest): the hub's game switcher shows a port that runs as a
+// module inside this exe. Its own pipeline and buffers, made on first use; the game's own present path (encode_present) is untouched.
+namespace {
+const char *const kGuestShader = R"(
+@group(0) @binding(0) var<storage, read> pixels: array<u32>;
+@group(0) @binding(1) var<uniform> size: vec4<u32>;
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Out {
+    var o: Out;
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    return o;
+}
+@fragment fn fs(i: Out) -> @location(0) vec4<f32> {
+    let x = min(u32(i.uv.x * f32(size.x)), size.x - 1u);
+    let y = min(u32(i.uv.y * f32(size.y)), size.y - 1u);
+    let c = unpack4x8unorm(pixels[y * size.x + x]);
+    return vec4<f32>(c.z, c.y, c.x, 1.0);
+}
+)";
+struct Guest {
+    WGPURenderPipeline pipeline = nullptr;
+    WGPUBindGroupLayout layout = nullptr;
+    WGPUBuffer pixels = nullptr, size = nullptr;
+    WGPUBindGroup group = nullptr;
+    std::uint64_t capacity = 0;
+} g_guest;
+bool make_guest_pipeline() {
+    WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
+    source.code = view(kGuestShader);
+    WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    md.nextInChain = &source.chain;
+    WGPUShaderModule module = wgpuDeviceCreateShaderModule(g_device, &md);
+    WGPUBindGroupLayoutEntry le[2] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+    le[0].binding = 0; le[0].visibility = WGPUShaderStage_Fragment; le[0].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+    le[1].binding = 1; le[1].visibility = WGPUShaderStage_Fragment; le[1].buffer.type = WGPUBufferBindingType_Uniform;
+    WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    ld.entryCount = 2; ld.entries = le;
+    g_guest.layout = wgpuDeviceCreateBindGroupLayout(g_device, &ld);
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_guest.layout;
+    WGPUPipelineLayout pipeline_layout = wgpuDeviceCreatePipelineLayout(g_device, &pld);
+    WGPUColorTargetState color = WGPU_COLOR_TARGET_STATE_INIT;
+    color.format = g_surface_format;
+    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
+    fragment.module = module; fragment.entryPoint = view("fs"); fragment.targetCount = 1; fragment.targets = &color;
+    WGPURenderPipelineDescriptor rd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rd.layout = pipeline_layout; rd.vertex.module = module; rd.vertex.entryPoint = view("vs"); rd.fragment = &fragment;
+    g_guest.pipeline = wgpuDeviceCreateRenderPipeline(g_device, &rd);
+    wgpuShaderModuleRelease(module);
+    wgpuPipelineLayoutRelease(pipeline_layout);
+    g_guest.size = make_buffer(16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+    if (!g_guest.pipeline) std::fprintf(stderr, "[gpu] cannot make the guest game's pipeline: its picture is not shown\n");
+    return g_guest.pipeline != nullptr;
+}
+}  // namespace
+
+bool present_guest(const std::uint32_t *bgra, std::uint32_t width, std::uint32_t height) {
+    if (!g_surface || !bgra || !width || !height) return false;
+    post::drain();
+    if (!g_guest.pipeline && !make_guest_pipeline()) return false;
+    const std::uint64_t bytes = static_cast<std::uint64_t>(width) * height * 4;
+    if (bytes > g_guest.capacity) {
+        if (g_guest.group) wgpuBindGroupRelease(g_guest.group);
+        if (g_guest.pixels) wgpuBufferRelease(g_guest.pixels);
+        g_guest.capacity = std::max<std::uint64_t>(bytes, 1u << 20);
+        g_guest.pixels = make_buffer(g_guest.capacity, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+        WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+        be[0].binding = 0; be[0].buffer = g_guest.pixels; be[0].size = WGPU_WHOLE_SIZE;
+        be[1].binding = 1; be[1].buffer = g_guest.size; be[1].size = 16;
+        WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bd.layout = g_guest.layout; bd.entryCount = 2; bd.entries = be;
+        g_guest.group = wgpuDeviceCreateBindGroup(g_device, &bd);
+    }
+    wgpuQueueWriteBuffer(g_queue, g_guest.pixels, 0, bgra, bytes);
+    const std::uint32_t sz[4] = {width, height, 0, 0};
+    wgpuQueueWriteBuffer(g_queue, g_guest.size, 0, sz, sizeof sz);
+    WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
+    wgpuSurfaceGetCurrentTexture(g_surface, &st);
+    if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal && st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+        if (st.texture) wgpuTextureRelease(st.texture);
+        if (st.status == WGPUSurfaceGetCurrentTextureStatus_Outdated || st.status == WGPUSurfaceGetCurrentTextureStatus_Lost) configure_surface();
+        return false;
+    }
+    WGPUTextureView target = wgpuTextureCreateView(st.texture, nullptr);
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
+    WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    color.view = target; color.loadOp = WGPULoadOp_Clear; color.storeOp = WGPUStoreOp_Store; color.clearValue = WGPUColor{0.0, 0.0, 0.0, 1.0};
+    WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rd.colorAttachmentCount = 1; rd.colorAttachments = &color;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
+    const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height), pa = static_cast<float>(width) / height;
+    const float vw = std::min(sw, sh * pa), vh = vw / pa;   // the guest's own shape, centred, black round it
+    wgpuRenderPassEncoderSetViewport(rp, (sw - vw) * 0.5f, (sh - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
+    wgpuRenderPassEncoderSetPipeline(rp, g_guest.pipeline);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_guest.group, 0, nullptr);
+    wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    wgpuRenderPassEncoderRelease(rp);
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(g_queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+    wgpuCommandEncoderRelease(enc);
+#ifndef __EMSCRIPTEN__
+    wgpuSurfacePresent(g_surface);
+#endif
+    wgpuTextureViewRelease(target);
+    wgpuTextureRelease(st.texture);
+    return true;
 }
 
 bool present_again() {

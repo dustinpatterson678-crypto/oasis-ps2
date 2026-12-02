@@ -1,6 +1,7 @@
 #include "queue.hpp"
 
 #include "ps2/hitch.hpp"
+#include "ps2/lag.hpp"  // (ours) the lag debugger
 
 #include <algorithm>
 #include <climits>
@@ -305,6 +306,7 @@ void Ring::publish(bool force) {
 // ring empty or goes to sleep; a wake missed between the two costs at most the 1 ms the sleep is bounded by, and needs the whole ring
 // unread.
 void Ring::wait_for_space(std::uint64_t until_tail) {
+    lag::Scope lag_scope(lag::kWaitDraw);  // (ours, 2026-11-30 overnight) a full ring: waiting for the other thread
     if (write_ != published_ || wake_owed_) publish(true);
     const std::uint64_t t0 = qs_on() ? now_us() : 0, w0 = wait_stats() ? now_ns() : 0;
     for (;;) {

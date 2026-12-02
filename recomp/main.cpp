@@ -122,7 +122,7 @@ std::map<std::uint32_t, Toggle> read_toggles(const std::string &path) {
 }
 
 int usage() {
-    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--probes file] [--toggles file] [--out dir] [--stats]\n");
+    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--probes file] [--toggles file] [--hooks file] [--out dir] [--stats]\n");
     std::fprintf(stderr, "       eerecomp --live-image <captured.bin> --base <hex> --stamp <hex> --out <dir> [--entry <hex>]... [--expect-name <base_crc>] [--dense-checks]\n");
     return 2;
 }
@@ -200,7 +200,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    std::string elf_path = argv[1], entries_path, out, probes_path, toggles_path, modules_dir, overlays_dir;
+    std::string elf_path = argv[1], entries_path, out, probes_path, toggles_path, modules_dir, overlays_dir, hooks_path;
     bool stats = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -211,6 +211,9 @@ int main(int argc, char **argv) {
         else if (arg == "--toggles" && i + 1 < argc) toggles_path = argv[++i];
         else if (arg == "--modules" && i + 1 < argc) modules_dir = argv[++i];
         else if (arg == "--overlays" && i + 1 < argc) overlays_dir = argv[++i];
+        // (2026-11-30) --hooks <game dir>\hooks.txt: the built-in code gets the same host hooks as live code (ps2/hooks.hpp), so a hook
+        // works on a function the exe already contains (FFX's Config page for the gore settings: 0x233108, 0x2321F8, 0x232238).
+        else if (arg == "--hooks" && i + 1 < argc) hooks_path = argv[++i];
         else return usage();
     }
 
@@ -338,6 +341,17 @@ int main(int argc, char **argv) {
             if (!probes_path.empty())
                 for (std::uint32_t a : read_entries(probes_path).main) options.probes.insert(a);
             if (!toggles_path.empty()) options.toggles = read_toggles(toggles_path);
+            if (!hooks_path.empty()) {  // one hex address per line, "#" comments: the format the runtime reads (ps2/hooks.hpp)
+                std::ifstream in(hooks_path);
+                if (!in) throw std::runtime_error("cannot read the hooks list " + hooks_path);
+                for (std::string text; std::getline(in, text);) {
+                    text = text.substr(0, text.find('#'));
+                    const auto first = text.find_first_not_of(" \t\r");
+                    if (first == std::string::npos) continue;
+                    options.hooks.insert(static_cast<std::uint32_t>(std::stoul(text.substr(first), nullptr, 16)));
+                }
+                std::printf("%zu function(s) with a host hook (%s)\n", options.hooks.size(), hooks_path.c_str());
+            }
             generate(translations, options);
         }
     } catch (const std::exception &error) {

@@ -54,6 +54,12 @@
 #include "stretch.hpp"
 #ifdef PS2_GPU
 #include "../runtime/src/gs/gpu/overlay.hpp"  // the quick menu's panel in the WebGPU present pass
+#ifdef PS2_GUEST_GAMES
+#include "guest.hpp"  // (hub session) the game switcher: another port shown in this window
+#endif
+#endif
+#ifdef PS2_RINGGATE
+#include "ringgate/audio.hpp"  // (ours, 2026-11-30) his Ring Gate build only: the sound for Minecraft
 #endif
 
 namespace {
@@ -805,6 +811,12 @@ void poll_port(int port) {
         stick(pad, SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY, rx, ry);
     }
     if (g_menu.is_open()) g_block_input[port] = true;
+#ifdef PS2_GUEST_GAMES
+    if (ps2::host::guest::active()) {   // (hub session) the pad goes to the guest game shown in this window; this game gets nothing pressed
+        if (port == 0) ps2::host::guest::pad(pressed, lx, ly, rx, ry);
+        pressed = 0; lx = ly = rx = ry = 0x80; l2 = r2 = 0xFF;
+    }
+#endif
     if (g_block_input[port]) {
         if (!pressed) g_block_input[port] = false;  // all let go: from the next pass on the game gets this port again
         pressed = 0;
@@ -1067,6 +1079,98 @@ bool capture_event(const SDL_Event &e) {
     return true;
 }
 
+// ---- (ours, 2026-12-01, Reignited menu session) QUIT and CHANGE KEYS asked for by the game's own menu (ps2/video.hpp) ----
+// His rule: every F1 item lives in the game's menus. The game's page (runtime/src/gs/gpu/reignited_menu.cpp) asks; this loop does it the
+// same way the quick menu's Quit and keys page above do, and publishes the key rows the page shows.
+int g_game_capture = -1;            // the button (keymap action) waiting for its key from the game's page; -1 none
+std::string g_game_key_note;        // what the last change from the game's page did
+bool g_game_rows_dirty = true;      // publish the rows again (after a change; also every 30 frames: keys.ini may change on disk)
+
+void publish_game_key_rows() {
+    std::vector<ps2::KeyRowText> rows;
+    rows.reserve(keymap::kChangeableCount);
+    for (int a = 0; a < keymap::kChangeableCount; ++a) rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
+    ps2::note_key_rows(std::move(rows), g_game_key_note);
+    ps2::note_key_capturing(g_game_capture >= 0);
+}
+
+// The game's page waits for a key: as capture_event, for the button the page asked for. Esc or a controller button cancels (a controller
+// button is how the page's own Circle reaches us; it never becomes a key). True for every input event (nothing reaches the game meanwhile).
+bool game_capture_event(const SDL_Event &e) {
+    int input = 0;
+    switch (e.type) {
+    case SDL_KEYDOWN:
+        if (e.key.repeat) return true;
+        if (e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) {
+            g_game_capture = -1;
+            g_game_key_note = "Nothing changed.";
+            publish_game_key_rows();
+            return true;
+        }
+        input = e.key.keysym.scancode;
+        break;
+    case SDL_MOUSEBUTTONDOWN: input = mouse_input(e.button.button); break;
+    case SDL_MOUSEWHEEL: input = e.wheel.y > 0 ? keymap::kWheelUp : e.wheel.y < 0 ? keymap::kWheelDown : 0; break;
+    case SDL_CONTROLLERBUTTONDOWN:
+        g_game_capture = -1;
+        g_game_key_note = "Nothing changed.";
+        publish_game_key_rows();
+        return true;
+    case SDL_KEYUP: case SDL_MOUSEBUTTONUP: case SDL_MOUSEMOTION: case SDL_CONTROLLERBUTTONUP: case SDL_CONTROLLERAXISMOTION: return true;
+    default: return false;
+    }
+    if (input == 0) return true;
+    std::vector<int> changed;
+    std::string message;
+    if (keymap::assign_input(g_keys, g_game_capture, input, changed, message)) {
+        g_game_capture = -1;
+        write_key_lines(changed);
+        std::fprintf(stderr, "[menu] keys from the game's menu: %s\n", message.c_str());
+    }
+    g_game_key_note = message;  // (when it was refused the button stays waiting)
+    publish_game_key_rows();
+    return true;
+}
+
+// once a frame from show_speed
+void game_menu_requests() {
+    static unsigned frames = 0;
+    if (ps2::take_quit_request()) {
+        std::fprintf(stderr, "[menu] Quit the game from the game's menu: the memory card is written, the game ends\n");
+        ps2::flush_memory_card();
+        ps2::halt("quit from the game's menu");
+        close_menu("Quit the game");
+        return;
+    }
+    if (const int a = ps2::take_key_capture_request(); a != -2) {
+        g_game_capture = (a >= 0 && a < keymap::kChangeableCount) ? a : -1;
+        g_game_key_note = g_game_capture >= 0 ? std::string() : "Nothing changed.";
+        if (g_game_capture >= 0) std::fprintf(stderr, "[menu] the game's menu waits for a key for %s\n", keymap::action_label(g_game_capture));
+        // tests: PS2_TEST_KEY=<SDL scancode> is "pressed" through the window's own event queue (the same path as a real key; a test
+        // window never has the keyboard, his rule: tests never take focus)
+        if (const char *k = std::getenv("PS2_TEST_KEY"); k && *k && g_game_capture >= 0) {
+            SDL_Event ev{};
+            ev.type = SDL_KEYDOWN;
+            ev.key.keysym.scancode = static_cast<SDL_Scancode>(std::atoi(k));
+            SDL_PushEvent(&ev);
+        }
+        g_game_rows_dirty = true;
+    }
+    if (ps2::take_key_defaults_request()) {
+        std::vector<int> changed;
+        keymap::restore_default_inputs(g_keys, changed);
+        write_key_lines(changed);
+        g_game_capture = -1;
+        g_game_key_note = changed.empty() ? "These are the default keys already." : "The default keys are back.";
+        std::fprintf(stderr, "[menu] the default keys are back from the game's menu (%zu changed)\n", changed.size());
+        g_game_rows_dirty = true;
+    }
+    if (g_game_rows_dirty || ++frames % 30 == 0) {
+        g_game_rows_dirty = false;
+        publish_game_key_rows();
+    }
+}
+
 // what an entry does; step is -1 or 1 for left and right (Enter and a click go forward)
 void menu_command(quickmenu::Command c, int step) {
     using quickmenu::Command;
@@ -1128,7 +1232,20 @@ void menu_command(quickmenu::Command c, int step) {
     menu_paint();
 }
 
+// (ours, 2026-12-01) his word (2026-11-30 ~20:00): options live in the game's own menus, "never in the F1 menu or txt doc". A game
+// whose own menu carries the settings (ps2::game_menu_settings(): Deadlocked's Game Settings and Options rows since test63, with Quick
+// save/load, Change keys and Quit too) has no quick menu and no key card: F1, the Menu key, Select + Start, Guide and the Help key go to
+// the game like any other. PS2_DEV_MENU=1 brings them back as a developer tool. Games without such rows keep F1 as before.
+// F5/F8 quick save/load, F9 report, F2 look and F11 fullscreen stay as keys.
+bool dev_menu() {
+    static const bool on = std::getenv("PS2_DEV_MENU") && *std::getenv("PS2_DEV_MENU") == '1';
+    return on;
+}
+
+bool quick_menu_hidden() { return ps2::game_menu_settings() && !dev_menu(); }
+
 bool is_help_key(SDL_Scancode k) {
+    if (quick_menu_hidden()) return false;
     const std::vector<int> &keys = g_keys.inputs[keymap::Help];
     return std::find(keys.begin(), keys.end(), static_cast<int>(k)) != keys.end();
 }
@@ -1151,6 +1268,7 @@ bool menu_pointer_select() {
 bool menu_event(const SDL_Event &e) {
     using quickmenu::Command;
     if (!g_menu.is_open()) {
+        if (quick_menu_hidden()) return false;  // the game's own menu has everything (see dev_menu): the key or button is the game's
         if (e.type == SDL_KEYDOWN && !e.key.repeat && is_menu_key(e.key.keysym.scancode)) {
             open_menu((std::string("key ") + SDL_GetScancodeName(e.key.keysym.scancode)).c_str());
             return true;
@@ -1315,6 +1433,7 @@ void poll() {
             ps2::halt("window closed");
             close_menu("the window was closed");  // a game that waits for the menu must go on to see the halt
         }
+        if (g_game_capture >= 0 && !g_menu.is_open() && game_capture_event(e)) continue;  // (ours) the game's CHANGE KEYS page
         if (menu_event(e)) continue;
         if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) toggle_fullscreen();
         // F1 the quick menu (menu_event), F5 quick save, F8 quick load, F9 "something is wrong here" (the game's own buttons: keys.ini,
@@ -1381,6 +1500,7 @@ void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
 }
 
 void present() {
+    if (ps2::fast_forward() && ps2::frames_run() % 30 != 0) return;  // (ours, 2026-12-01, FFX cutscene skip) one picture in 30 while skipping
     if (g_gpu_present) {
         ps2::present_frame();
         return;
@@ -1422,6 +1542,30 @@ bool audio_paced() {
 
 constexpr double kSteerMs = 90.0;  // the sound the clock-paced game keeps waiting for the device: enough that a device taking large blocks does not dip it under the stretcher's gap guard (~45 ms with a 20 ms frame), which would stretch the sound for no reason
 
+// (ours, 2026-12-01, KH session) Sleeps about `ms` milliseconds. On Windows a HIGH-RESOLUTION waitable timer, not SDL_Delay: Windows 11
+// may ignore timeBeginPeriod(1) for a window that is not in front (test windows never take focus, his rule), and then SDL_Delay sleeps in
+// ~15.6 ms steps. Measured: KH's Dive took 6.0 ms a frame headless but showed 126 frames of 25-27 ms in a window (FFX's field: 298), all
+// of it the frame wait ("ee" in the lag log); a 10 ms sleep became ~16. The high-resolution timer (Windows 10 1803+) is not coarsened;
+// without it, SDL_Delay as before.
+void precise_sleep_ms(double ms) {
+    if (ms <= 0) return;
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -static_cast<LONGLONG>(ms * 10000.0);  // relative, in 100 ns units
+        if (SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0)) {
+            WaitForSingleObject(timer, INFINITE);
+            return;
+        }
+    }
+#endif
+    SDL_Delay(static_cast<Uint32>(ms));
+}
+
 // Waits until the performance counter reaches `target`: sleeps while more than 2 ms are left, then spins, for a frame edge within
 // a few microseconds (SDL_Delay alone wakes up to a millisecond late, which is the unevenness this is meant to remove).
 void wait_until(std::uint64_t target) {
@@ -1430,13 +1574,17 @@ void wait_until(std::uint64_t target) {
         const std::uint64_t now = SDL_GetPerformanceCounter();
         if (now >= target) return;
         const double left_ms = static_cast<double>(target - now) * 1000.0 / static_cast<double>(frequency);
-        if (left_ms > 2.0) SDL_Delay(static_cast<Uint32>(left_ms - 1.5));
+        if (left_ms > 2.0) precise_sleep_ms(left_ms - 1.5);
         else std::this_thread::yield();
     }
 }
 
 void pace() {
     if (no_limit()) return;
+    if (ps2::fast_forward()) {  // (ours, 2026-12-01, FFX cutscene skip) no wait while a scene is skipped; the clock starts again after
+        g_last = 0;
+        return;
+    }
     static bool stuck = false;  // the device took no sound for a second; the clock paces the game until it takes some again
     if (g_audio && !audio_paced() && !stuck) {
         g_pipe->frame(audio_seconds());
@@ -1481,8 +1629,8 @@ void pace() {
     const std::uint64_t period = frequency / (ps2::g_options.pal ? 50 : 60);
     const std::uint64_t now = SDL_GetPerformanceCounter();
     if (g_last && now - g_last < period) {
-        SDL_Delay(static_cast<Uint32>((period - (now - g_last)) * 1000 / frequency));
         g_last += period;
+        wait_until(g_last);  // (ours, 2026-12-01, KH session) the exact frame edge, as the sound-steered path above (was SDL_Delay of whole ms)
     } else {
         g_last = now;
     }
@@ -1530,6 +1678,47 @@ void show_speed() {
         g_scale_now = g_scale_next = g_keys.scale = cur_scale;
         rewrite_keys_file([cur_scale](const std::string &t) { return keymap::with_scale(t, cur_scale); }, "resolution");
     }
+    // (ours, 2026-12-01) the game's own Options menu (Reignited rows, on the emulation thread) sets these; the window adopts and saves them
+    // where F2 / F11 / the quick menu do, so a value chosen there sticks and keys.ini stays the one place they live.
+    const int cur_look = static_cast<int>(ps2::video_options() & 7u);
+    if (cur_look != g_look && cur_look < keymap::kLookCount) {
+        g_look = g_keys.look = cur_look;
+        refresh_title();
+        std::fprintf(stderr, "[video] picture look %d from the game's menu: %s\n", g_look, keymap::look_name(g_look));
+        if (!g_look_forced) rewrite_keys_file([](const std::string &t) { return keymap::with_look(t, g_look); }, "look");
+    }
+    if (const int fs = ps2::take_fullscreen_request(); fs != -2) {
+        const bool full = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
+        if (fs == -1 || (fs == 1) != full) toggle_fullscreen();
+    }
+    ps2::note_fullscreen(SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN);
+    if (const int s = ps2::take_sharp_2d_request(); s >= 0 && s <= 2 && !g_sharp_locked && s != g_sharp_next) {
+        g_sharp_next = g_keys.sharp_2d = s;
+        rewrite_keys_file([](const std::string &t) { return keymap::with_sharp_2d(t, g_sharp_next); }, "2D art filter");
+        std::fprintf(stderr, "[menu] 2D art %s for the next start, from the game's menu\n", keymap::sharp_2d_word(g_sharp_next));
+    }
+    ps2::note_sharp_2d_next(g_sharp_next);
+    game_menu_requests();  // (ours, 2026-12-01) QUIT and CHANGE KEYS from the game's own menu
+    if (quick_menu_hidden() && g_notice_text == kStartNotice) {  // the game's menu took over (its rows register at the first frame): no "F1 = menu"
+        g_notice_text.clear();
+        refresh_title();
+    }
+    // (ours, 2026-12-01, tests) PS2_TEST_KEY_AT=<window frame>:<SDL scancode>: one key "pressed" through the window's own event queue at that
+    // frame of this window (the path of a real key; a test window never has the keyboard). F1 is 58.
+    static const std::pair<long, int> test_key = [] {
+        long at = -1;
+        int code = 0;
+        if (const char *v = std::getenv("PS2_TEST_KEY_AT")) std::sscanf(v, "%ld:%d", &at, &code);
+        return std::pair<long, int>{at, code};
+    }();
+    static long window_frames = 0;
+    if (test_key.first >= 0 && ++window_frames == test_key.first) {
+        SDL_Event ev{};
+        ev.type = SDL_KEYDOWN;
+        ev.key.keysym.scancode = static_cast<SDL_Scancode>(test_key.second);
+        SDL_PushEvent(&ev);
+        std::fprintf(stderr, "[test] key %d pushed at window frame %ld\n", test_key.second, window_frames);
+    }
     if (!start) {
         start = now;
         cpu_start = process_cpu_seconds();
@@ -1539,12 +1728,17 @@ void show_speed() {
     const double seconds = static_cast<double>(now - start) / static_cast<double>(SDL_GetPerformanceFrequency());
     if (seconds < 1.0) return;
     const double cpu = process_cpu_seconds(), gpu = ps2::gpu_busy_ms();
-    char title[192];
+    char title[256];
     const double queued = queued_ms();
     char stretched[40] = "";  // "audio 62 ms" is the game's sound waiting; when it is played slower, by how much
     if (g_pipe && g_pipe->tempo() < 0.995) std::snprintf(stretched, sizeof stretched, ", stretched x%.1f", 1.0 / g_pipe->tempo());
-    std::snprintf(title, sizeof title, "ps2-native-recomp  %.1f fps  CPU %.0f%%  GPU %.0f%%  RAM %.0f MB  audio %.0f ms%s", static_cast<double>(frames) / seconds,
-                  (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0), resident_mb(), queued, stretched);
+    // (2026-11-30) said in plain words what each number is: he read "CPU 88% GPU 38%" here against Task Manager's "CPU 33% GPU 17%" ("these
+    // info dont match"). CPU is this program's processor time per second (88% = 0.88 of ONE core), Task Manager's is the whole PC (all its
+    // threads, every program); GPU is the share of time our own GPU work kept the card busy. So the title gives cores used and the PC share.
+    static const double threads = std::max(1u, std::thread::hardware_concurrency());
+    const double cores = (cpu - cpu_start) / seconds;
+    std::snprintf(title, sizeof title, "ps2-native-recomp  %.1f fps  this game: CPU %.1f cores (%.0f%% of the PC)  GPU busy %.0f%%  RAM %.0f MB  audio %.0f ms%s",
+                  static_cast<double>(frames) / seconds, cores, cores / threads * 100.0, (gpu - gpu_start) / (seconds * 10.0), resident_mb(), queued, stretched);
     g_speed_title = title;
     refresh_title();
     start = now;
@@ -1633,9 +1827,14 @@ void on_vblank() {
 
 // The quick menu with threads: the emulation thread waits here, at the end of its frame, until the menu closes.
 void hold_for_menu() {
-    if (!g_menu_hold.load(std::memory_order_acquire)) return;
+#ifdef PS2_GUEST_GAMES
+    const auto holding = [] { return g_menu_hold.load(std::memory_order_acquire) || ps2::host::guest::active(); };   // (hub session) a guest game is shown
+#else
+    const auto holding = [] { return g_menu_hold.load(std::memory_order_acquire); };
+#endif
+    if (!holding()) return;
     const double since = audio_seconds();
-    while (g_menu_hold.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    while (holding()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     if (g_pipe) g_pipe->note_wait(audio_seconds() - since);  // the wait is no slowness of the game: no stretched sound after it
     g_last = 0;
 }
@@ -1756,6 +1955,7 @@ void mix_beep(std::int16_t *samples, std::size_t frames) {
 
 // The sound chip's batches of 32 frames arrive here on the emulation thread.
 void queue_audio(const std::int16_t *samples, std::size_t frames) {
+    if (ps2::fast_forward()) return;  // (ours, 2026-12-01, FFX cutscene skip) the skipped scene's sound is dropped, not queued (it would hold the game)
     const double now = audio_seconds();
     pushlog().add(0, static_cast<int>(frames), now);
     g_pipe->push(samples, frames, now);
@@ -1771,6 +1971,22 @@ void audio_callback(void *, Uint8 *stream, int length) {
     }
     ps2::crash::test_poll(ps2::crash::Thread::Sound);
     g_pipe->render(reinterpret_cast<std::int16_t *>(stream), static_cast<std::size_t>(length) / 4, audio_seconds(), mix_beep);
+#ifdef PS2_RINGGATE
+    // (ours, 2026-11-30) his Ring Gate build: the block at full strength for Minecraft (host/ringgate/audio.cpp; Minecraft's own sliders set
+    // its volume), the speakers silent while Minecraft plays it. The device runs at 48000 Hz stereo (opened so, SDL converts after).
+    ps2rg::audio_out(reinterpret_cast<std::int16_t *>(stream), static_cast<std::size_t>(length) / 4, 48000);
+#endif
+    // (ours, 2026-11-30) PS2_VOLUME=<percent> (0..100): quieter sound without touching Windows' own volume, for test windows that play
+    // while their owner is doing something else.
+    static const int volume = [] {
+        const char *v = std::getenv("PS2_VOLUME");
+        const int p = v && *v ? std::atoi(v) : 100;
+        return p < 0 ? 0 : p > 100 ? 100 : p;
+    }();
+    if (volume < 100) {
+        std::int16_t *s = reinterpret_cast<std::int16_t *>(stream);
+        for (int i = 0; i < length / 2; ++i) s[i] = static_cast<std::int16_t>(s[i] * volume / 100);
+    }
 }
 
 void write_audio_dumps() {
@@ -1880,19 +2096,40 @@ bool open_window(bool fullscreen) {
 #endif
     g_game_title = ps2::os::env("PS2_WINDOW_TITLE");
     const std::string initial_title = g_game_title.empty() ? g_speed_title : g_game_title + "   |   " + g_speed_title;
-    g_window = SDL_CreateWindow(initial_title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ps2::g_options.widescreen ? 1280 : 960, 720, flags);
+    // (ours, 2026-11-30) PS2_WINDOW_POS=x,y places the window (a test opens on the screen meant for tests); PS2_NO_ACTIVATE=1 shows it
+    // without taking the keyboard from what its owner is using.
+    int win_x = SDL_WINDOWPOS_CENTERED, win_y = SDL_WINDOWPOS_CENTERED;
+    if (const char *pos = std::getenv("PS2_WINDOW_POS"); pos && *pos) {
+        int x = 0, y = 0;
+        if (std::sscanf(pos, "%d,%d", &x, &y) == 2) { win_x = x; win_y = y; }
+    }
+    if (const char *na = std::getenv("PS2_NO_ACTIVATE"); na && *na == '1') SDL_SetHint(SDL_HINT_WINDOW_NO_ACTIVATION_WHEN_SHOWN, "1");
+    // (ours, 2026-11-30) PS2_WINDOW_SIZE=w,h: the window's size (a measurement at 3840x2160 on a PC without a 4K screen);
+    // PS2_WINDOW_HIDDEN=1: the window is never shown (nothing on any screen), its picture is still drawn and presented, so the GPU cost
+    // of a size no screen has can be timed (PS2_GPU_PROFILE) without touching his screens.
+    int win_w = ps2::g_options.widescreen ? 1280 : 960, win_h = 720;
+    if (const char *size = std::getenv("PS2_WINDOW_SIZE"); size && *size) {
+        int w = 0, h = 0;
+        if (std::sscanf(size, "%d,%d", &w, &h) == 2 && w > 0 && h > 0) { win_w = w; win_h = h; }
+    }
+    const bool hidden = std::getenv("PS2_WINDOW_HIDDEN") && *std::getenv("PS2_WINDOW_HIDDEN") == '1';
+    if (hidden) flags |= SDL_WINDOW_HIDDEN;
+    g_window = SDL_CreateWindow(initial_title.c_str(), win_x, win_y, win_w, win_h, flags);
     if (!g_window) {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;
     }
-    SDL_ShowWindow(g_window);
-    SDL_RaiseWindow(g_window);
+    if (!hidden) SDL_ShowWindow(g_window);
+    // (ours, 2026-11-30) a test window (PS2_NO_ACTIVATE=1) is neither raised nor made the foreground window: his rule, tests never take
+    // the keyboard from the game he is playing (the hint above alone was undone by these two calls)
+    const bool no_activate = hidden || (std::getenv("PS2_NO_ACTIVATE") && *std::getenv("PS2_NO_ACTIVATE") == '1');
+    if (!no_activate) SDL_RaiseWindow(g_window);
 #ifdef _WIN32
     SDL_SysWMinfo wm_info;
     SDL_VERSION(&wm_info.version);
-    if (SDL_GetWindowWMInfo(g_window, &wm_info) && wm_info.subsystem == SDL_SYSWM_WINDOWS) {
-        ShowWindow(static_cast<HWND>(wm_info.info.win.window), SW_SHOWNORMAL);
-        SetForegroundWindow(static_cast<HWND>(wm_info.info.win.window));
+    if (!hidden && SDL_GetWindowWMInfo(g_window, &wm_info) && wm_info.subsystem == SDL_SYSWM_WINDOWS) {
+        ShowWindow(static_cast<HWND>(wm_info.info.win.window), no_activate ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
+        if (!no_activate) SetForegroundWindow(static_cast<HWND>(wm_info.info.win.window));
     }
 #endif
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
@@ -2067,10 +2304,12 @@ int run_window(const std::function<int()> &emulate) {
     }
     ps2::g_options.on_vblank = [] {
         const auto t0 = WaitLog::Clock::now();
+        ps2::reflex_frame_handed(ps2::frames_run());  // (ours, 2026-12-01) Reflex marker: this frame goes to the window
         ps2::post_present();
         const auto t1 = WaitLog::Clock::now();
         pace();
         hold_for_menu();
+        ps2::reflex_frame_start(ps2::frames_run() + 1);  // (ours, 2026-12-01) NVIDIA Reflex (off by default): its wait, then the next frame reads the pads
         if (ps2::hitch::on()) {  // PS2_HITCH_LOG=<ms>: a frame of the emulation thread that took long, and what it waited for (docs/hitches.md)
             static auto last = WaitLog::Clock::now();
             static double last_cpu = ps2::hitch::thread_cpu_ms();
@@ -2115,6 +2354,18 @@ int run_window(const std::function<int()> &emulate) {
         } else {
             poll();
         }
+#ifdef PS2_GUEST_GAMES
+        ps2::host::guest::tick();
+        if (ps2::host::guest::active()) {   // (hub session) a guest game fills this window; this game waits in hold_for_menu
+            const std::uint32_t *gp = nullptr; std::uint32_t gw = 0, gh = 0;
+            if (ps2::host::guest::picture(gp, gw, gh)) {
+                if (g_gpu_present) ps2::gs::gpu::present_guest(gp, gw, gh);
+                else { std::vector<std::uint32_t> rgba(gp, gp + std::size_t(gw) * gh); for (auto &p : rgba) p = (p & 0xFF00FF00u) | ((p >> 16) & 0xFFu) | ((p & 0xFFu) << 16); show_pixels(rgba.data(), gw, gh); }
+            }
+            SDL_Delay(4);
+            continue;
+        }
+#endif
         window_stage("drawing the pictures of the emulation (render_pending)");
         if (!waits().on) {
             if (ps2::render_pending(g_gpu_present, g_gpu_present ? none : copy, show_speed, 8.0) == ps2::Rendered::idle) {

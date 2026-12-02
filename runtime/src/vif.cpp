@@ -134,7 +134,10 @@ void note_unknown(int unit, std::uint32_t cmd) {
     }
 }
 
-std::uint8_t *vu_data(int unit) { return unit ? g_vu1_mem : g_vu0_mem; }
+std::uint8_t *vu_data(int unit) {
+    if (!unit) g_vu0_mem_touched = true;   // (ours) hw.hpp: VIF0 writes wake a parked VU0 program
+    return unit ? g_vu1_mem : g_vu0_mem;
+}
 std::uint32_t vu_qwords(int unit) { return unit ? 1024u : 256u; }
 
 std::uint32_t element_bits(std::uint32_t vl) {

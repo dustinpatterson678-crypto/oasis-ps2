@@ -295,6 +295,20 @@ void guard_cases() {
         no_magic[0] = 'X';
         ps2::iop::sio2::page_ecc(no_magic.data(), no_magic.data() + 512);
         check(!whole(no_magic), "check: a page 0 that is not a superblock fails");
+        // (2026-11-30) his PCSX2 card: 8 bytes at the start of page 1 (the superblock's cluster, never read by mcman) beside an erased
+        // page's ECC. A console reads it; we called the whole card damaged and FFX had no Load Game.
+        static const std::uint8_t kPcsx2Page1[8] = {0xec, 0xf0, 0xd5, 0x9e, 0xa6, 0xe7, 0x38, 0xb7};
+        Bytes pcsx2 = valid_card(22);
+        std::memset(pcsx2.data() + 528, 0xFF, 512);
+        std::memcpy(pcsx2.data() + 528, kPcsx2Page1, 8);
+        static const std::uint8_t kErasedEcc[12] = {0x77, 0x7f, 0x7f, 0x77, 0x7f, 0x7f, 0x77, 0x7f, 0x7f, 0x77, 0x7f, 0x7f};
+        std::memcpy(pcsx2.data() + 528 + 512, kErasedEcc, 12);
+        check(whole(pcsx2), "check: a PCSX2 card with odd bytes in page 1 (the superblock's cluster) passes");
+        Bytes page2 = valid_card(23);   // page 2 made exactly like his page 1 (8 bytes over an erased page, an erased page's ECC)
+        std::memset(page2.data() + 2 * 528, 0xFF, 512);
+        std::memcpy(page2.data() + 2 * 528, kPcsx2Page1, 8);
+        std::memcpy(page2.data() + 2 * 528 + 512, kErasedEcc, 12);
+        check(!whole(page2), "check: the same bytes in page 2 (a page mcman reads) still fail");
     }
     {
         // each run copies the card file into card.backups before it first replaces it; the same card is not copied twice

@@ -15,6 +15,7 @@ alignas(64) std::uint8_t g_ram[kRamSize + 64];
 alignas(64) std::uint8_t g_spr[kScratchpadSize];
 alignas(64) std::uint8_t g_vu0_code[4096];
 alignas(64) std::uint8_t g_vu0_mem[4096];
+bool g_vu0_mem_touched = false;   // (ours) hw.hpp
 alignas(64) std::uint8_t g_vu1_code[16384];
 alignas(64) std::uint8_t g_vu1_mem[16384];
 
@@ -152,8 +153,8 @@ struct Target {
 
 std::uint8_t *vu_memory(std::uint32_t p) {
     switch ((p >> 12) & 0xFu) {
-    case 0x0: return g_vu0_code + (p & 0xFFFu);
-    case 0x4: return g_vu0_mem + (p & 0xFFFu);
+    case 0x0: g_vu0_mem_touched = true; return g_vu0_code + (p & 0xFFFu);   // (ours) hw.hpp
+    case 0x4: g_vu0_mem_touched = true; return g_vu0_mem + (p & 0xFFFu);
     case 0x8: case 0x9: case 0xA: case 0xB: return g_vu1_code + (p & 0x3FFFu);
     case 0xC: case 0xD: case 0xE: case 0xF: return g_vu1_mem + (p & 0x3FFFu);
     default: return nullptr;

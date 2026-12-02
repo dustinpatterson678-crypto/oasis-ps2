@@ -1,3 +1,4 @@
+#include "ps2/lag.hpp"  // (ours) the lag debugger
 #include "vu_micro.hpp"
 
 #include "gs/gif.hpp"
@@ -14,7 +15,9 @@
 
 #include "ps2/state.hpp"
 
+#include <bit>
 #include <algorithm>
+#include <bitset>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -458,6 +461,14 @@ std::uint8_t *qword(Unit &u, std::uint32_t index) {
     return u.data + (index & (u.data_qwords - 1)) * 16;
 }
 
+// (ours, 2026-11-30) A store by a microprogram: tells the VU0 wait-loop check (run_reference) that the program wrote its data memory,
+// without comparing all 4 KiB every 64 steps (that memcmp was 10 % of Deadlocked's level frames).
+bool g_vu_stored = false;
+std::uint8_t *qword_w(Unit &u, std::uint32_t index) {
+    g_vu_stored = true;
+    return u.data + (index & (u.data_qwords - 1)) * 16;
+}
+
 void store_vi(Vu0Regs &r, unsigned index, std::uint32_t value) {
     if (index) r.vi[index] = static_cast<std::uint16_t>(value);
 }
@@ -525,8 +536,89 @@ __attribute__((noinline)) void xgkick_wrapped(Unit &u, std::uint32_t first, std:
 
 // The packet is only measured here (one 8-byte read per GIF tag); the bytes are handed over where they lie in the data memory,
 // which gif::transfer copies before it returns, so nothing is copied twice and no 16 KiB buffer is set up for each kick.
+// (ours, 2026-12-01) PS2_XGKICK_LATE=1 (a test of a cause): the console's GIF reads an XGKICK packet after the instruction, at its own
+// pace, while the program runs on, so a program may write the packet's end (the tag with EOP) after its XGKICK. Read at once, such a
+// packet has no end (a "runaway", cut: its shapes are lost). Deadlocked: 270,759 runaway kicks in his 22:50 session, and floors near
+// the camera missing (holes into space) in software GS and GPU alike, so the shapes never reached the GS. With the switch a kick
+// without an end is held and read again when the program ends (or at the next kick); g_late_* count what that found.
+struct PendingKick {
+    bool on = false;
+    Unit u;
+    std::uint32_t address = 0;
+    std::uint32_t whole = 0;   // PS2_XGKICK_LOG: qwords that were whole tags at the kick
+    std::uint32_t entry = 0;   // the program that kicked
+} g_pending_kick;
+std::uint64_t g_late_ended = 0, g_late_still = 0;
+bool xgkick_late() {
+    static const bool on = std::getenv("PS2_XGKICK_LATE") && *std::getenv("PS2_XGKICK_LATE") == '1';
+    return on;
+}
+// (ours, 2026-12-01, HP3's flicker) PS2_XGKICK_LOG=<first frame>,<last frame>: one line per kick without an end in those frames: the
+// program, the address, how many qwords were whole tags at the kick, and at the late read how long the packet is and what triggered the
+// read (the next kick or the program's end).
+bool xgkick_log_now() {
+    static const std::pair<std::uint64_t, std::uint64_t> range = [] {
+        unsigned long long a = 1, b = 0;
+        if (const char *v = std::getenv("PS2_XGKICK_LOG")) std::sscanf(v, "%llu,%llu", &a, &b);
+        return std::pair<std::uint64_t, std::uint64_t>{a, b};
+    }();
+    const std::uint64_t f = frame_count();
+    return f >= range.first && f <= range.second;
+}
+const char *g_flush_why = "";
+void xgkick_now(Unit &u, std::uint32_t address, bool late);
+void flush_pending_kick() {
+    if (!g_pending_kick.on) return;
+    g_pending_kick.on = false;
+    xgkick_now(g_pending_kick.u, g_pending_kick.address, true);
+}
+
+// (ours, 2026-12-01) PS2_VU_CHECK: what each XGKICK sends, as a hash of the packet's bytes at that moment, for the compiled run and the
+// interpreter's dry run of the same call; a call whose end state is the same can still send different packets (the floor holes).
+std::vector<std::uint64_t> *g_kick_hashes = nullptr;
+std::uint64_t g_vu1_entry_runs[16384] = {};  // PS2_VU_LIST: runs per VU1 entry address
+// the hand-over places (run_continuation): checked matches, or found different
+struct ContSite {
+    std::uint32_t good = 0;
+    std::uint32_t runs = 0;  // trusted runs, for the re-check of every 256th
+    bool bad = false;
+};
+std::unordered_map<std::uint64_t, ContSite> g_cont_sites;
+constexpr std::uint32_t kContTrust = 32;
+std::uint64_t g_cont_compiled = 0, g_cont_checked = 0, g_cont_interpreted = 0;
+void hash_kick(Unit &u, std::uint32_t address) {
+    const std::uint32_t qwords = u.data_qwords, first = address & (qwords - 1);
+    std::uint32_t q = first, count = 0;
+    bool done = false;
+    while (!done && count < qwords) {
+        std::uint64_t tag;
+        std::memcpy(&tag, qword(u, q), 8);
+        ++q, ++count;
+        const std::uint32_t nloop = static_cast<std::uint32_t>(tag) & 0x7FFFu, flg = static_cast<std::uint32_t>(tag >> 58) & 3u;
+        std::uint32_t nreg = static_cast<std::uint32_t>(tag >> 60) & 0xFu;
+        if (!nreg) nreg = 16;
+        const std::uint32_t body = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+        if (body > qwords - count) { --count; break; }
+        q += body, count += body;
+        done = (tag >> 15) & 1u;
+    }
+    std::uint64_t h = 0xCBF29CE484222325ull ^ (static_cast<std::uint64_t>(first) << 32) ^ count;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint8_t *p = qword(u, first + i);
+        for (int b = 0; b < 16; ++b) h = (h ^ p[b]) * 0x100000001B3ull;
+    }
+    g_kick_hashes->push_back(h);
+}
+
 void xgkick(Unit &u, std::uint32_t address) {
+    if (g_kick_hashes) hash_kick(u, address);
     if (g_reference_dry) return;
+    g_flush_why = "next kick";
+    flush_pending_kick();  // the packet before this one goes first, as the GIF reads them in order
+    xgkick_now(u, address, false);
+}
+
+void xgkick_now(Unit &u, std::uint32_t address, bool late) {
     const std::uint32_t qwords = u.data_qwords, first = address & (qwords - 1);
     std::uint32_t q = first, count = 0;
     bool done = false, cut = false;
@@ -552,6 +644,19 @@ void xgkick(Unit &u, std::uint32_t address) {
         count += body;
         done = eop;
     }
+    if (!late && (cut || !done) && xgkick_late()) {  // no end yet: read it again when the program ends (flush_pending_kick)
+        g_pending_kick.on = true;
+        g_pending_kick.u = u;
+        g_pending_kick.address = address;
+        g_pending_kick.whole = count;
+        g_pending_kick.entry = g_trace_vu1_pc & 16383u;
+        return;
+    }
+    if (late) ++((cut || !done) ? g_late_still : g_late_ended);
+    if (late && xgkick_log_now()) [[unlikely]]
+        std::fprintf(stderr, "[xgkick] frame %llu prog %04X kick %03X: whole at kick %u qw, late read (%s) %u qw %s\n",
+                     static_cast<unsigned long long>(frame_count()), g_pending_kick.entry, first, g_pending_kick.whole, g_flush_why, count,
+                     (cut || !done) ? "STILL NO END" : "ended");
     g_kicks[g_kick_count++ & 7u] = KickNote{first, count, g_trace_vu1_pc & 16383u, cut || !done};
     if (count) {
         if (first + count <= qwords) gif::transfer(1, u.data + first * 16, count);
@@ -650,7 +755,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
             break;
         }
         case 0x35: {
-            std::uint8_t *q = qword(u, r.vi[it]);
+            std::uint8_t *q = qword_w(u, r.vi[it]);
             for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &r.vf[fs].w[i], 4);
             store_vi(r, it, r.vi[it] + 1u);
             break;
@@ -663,7 +768,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         }
         case 0x37: {
             store_vi(r, it, r.vi[it] - 1u);
-            std::uint8_t *q = qword(u, r.vi[it]);
+            std::uint8_t *q = qword_w(u, r.vi[it]);
             for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &r.vf[fs].w[i], 4);
             break;
         }
@@ -700,7 +805,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
             break;
         }
         case 0x3F: {
-            std::uint8_t *q = qword(u, r.vi[is]);
+            std::uint8_t *q = qword_w(u, r.vi[is]);
             const std::uint32_t v = r.vi[it];
             for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &v, 4);
             break;
@@ -736,7 +841,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         break;
     }
     case 0x01: {
-        std::uint8_t *q = qword(u, r.vi[it] + static_cast<std::uint32_t>(imm11));
+        std::uint8_t *q = qword_w(u, r.vi[it] + static_cast<std::uint32_t>(imm11));
         for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &r.vf[fs].w[i], 4);
         break;
     }
@@ -752,7 +857,7 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         break;
     }
     case 0x05: {
-        std::uint8_t *q = qword(u, r.vi[is] + static_cast<std::uint32_t>(imm11));
+        std::uint8_t *q = qword_w(u, r.vi[is] + static_cast<std::uint32_t>(imm11));
         const std::uint32_t v = r.vi[it];
         for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) std::memcpy(q + i * 4, &v, 4);
         break;
@@ -821,7 +926,33 @@ void run_fast(int n, std::uint32_t address);
 
 std::unordered_map<std::uint64_t, ProgramFn> g_programs;
 std::unordered_map<std::uint64_t, ProgramFn> g_vu0_programs;
-void run_reference(int n, std::uint32_t address);
+void run_reference(int n, std::uint32_t address, std::uint32_t budget = 1'000'000u, bool resume = false);
+// (ours, 2026-11-30) A VU0 program that did not end: where it stands, to run on from there (vu0_slice). On a PS2, VU0 runs alongside the
+// EE; a program may wait in a loop for the EE (Deadlocked's at 0x0000: "ibeq vi1, vi0" until the EE writes vi1 with ctc2, while the EE
+// polls vf9/vf11 with qmfc2 for its results). Before, it was dropped after its budget and the EE polled forever (a black screen after
+// the opening scene). `idle`: the last slice changed nothing and nothing has changed since, so the next slice would only spin again.
+struct Vu0Park {
+    bool on = false, ending = false, idle = false;
+    bool proven = false;        // (ours) the wait loop was read from the code (wait_cycle: nops and vi branches only), not just seen unchanged
+    std::uint32_t entry = 0;    // (ours) the entry of the program that parked (run_compiled resume, vu0_slice)
+    bool at_wait = false;       // (ours) parked at the start of a wait loop known from its code (wait_cycle): a resume may park again at once
+    std::uint16_t wait_vi = 0;  // the vi registers its wait loop's branches read (bit per register); 0: unknown, all count
+    std::uint32_t pc = 0, npc = 0;
+    Vu0Regs seen{};
+    std::uint8_t mem[4096]{};
+} g_vu0_park;
+Vu0Regs g_vu0_spin{};               // VU0's registers and data memory 256 steps ago (run_reference: a wait loop changes neither)
+std::uint8_t g_vu0_spin_mem[4096]{};
+std::uint64_t g_vu0_parks = 0;
+// VU0 programs (by their key) the interpreter has seen end, and those it parked. A compiled program runs only once the interpreter has seen
+// it end in this run: compiled code cannot be parked (it spins its million steps and returns), so a program that waits for the EE must
+// meet the interpreter first, also after a state is loaded (Deadlocked's 0x0000 then spun and the EE polled forever).
+std::unordered_set<std::uint64_t> g_vu0_ends, g_vu0_waits;
+std::uint64_t g_vu0_running_key = 0;
+std::uint32_t g_vu0_running_entry = 0;   // (ours) the entry run() started last (Vu0Park::entry)
+bool g_vu0_spun = false;
+std::uint16_t g_vu0_window_vi = 0;  // the last run of VU0 ended in a wait loop (run_reference)
+std::uint64_t g_vu0_stat_starts = 0, g_vu0_stat_start_steps = 0, g_vu0_stat_resumes = 0, g_vu0_stat_resume_steps = 0;  // PS2_VU0_STATS (ours)  // the key of the program run() started last
 // A program seen at an entry before: the instruction pairs it can reach (as runs of addresses) and their code. When the code is
 // uploaded again and those pairs hold the same code, reachable() would find the same pairs and program_key() the same key.
 struct Candidate {
@@ -914,6 +1045,16 @@ std::uint64_t vu0_key(std::uint32_t entry) {
     lookup_vu0(entry);
     return g_vu0_entries[(entry & 4095u) >> 3].key;
 }
+
+// (ours, 2026-11-30) the resume handshake of compiled VU0 programs with wait heads (vu_ops.hpp, vurecomp_gen.cpp wait_back)
+std::uint32_t g_vu0_resume = 0xFFFFFFFFu;
+bool g_vu0_resume_was_refused = false;
+std::uint32_t vu0_take_resume() {
+    const std::uint32_t rp = g_vu0_resume;
+    g_vu0_resume = 0xFFFFFFFFu;
+    return rp;
+}
+void vu0_resume_refused() { g_vu0_resume_was_refused = true; }
 
 std::uint64_t g_vu0_restarts = 0;
 
@@ -1078,6 +1219,22 @@ std::string describe_packet(std::uint32_t address) {
 std::uint64_t runaway_kicks() { return g_runaway_total; }
 
 void runaway_summary() {
+    if (g_cont_compiled + g_cont_checked + g_cont_interpreted) {
+        std::size_t bad = 0;
+        for (const auto &[k, s] : g_cont_sites) bad += s.bad;
+        std::fprintf(stderr, "[vu1] hand-overs: %llu run compiled (trusted), %llu checked, %llu interpreted; %zu places, %zu of them differ\n",
+                     static_cast<unsigned long long>(g_cont_compiled), static_cast<unsigned long long>(g_cont_checked),
+                     static_cast<unsigned long long>(g_cont_interpreted), g_cont_sites.size(), bad);
+    }
+    if (std::getenv("PS2_VU_LIST")) {  // (ours, 2026-12-01) PS2_VU_LIST=1: every VU1 entry that ran (run_entry) and how often
+        std::fprintf(stderr, "[vu-list] VU1 entries run:");
+        for (std::uint32_t a = 0; a < 16384; a += 8)
+            if (g_vu1_entry_runs[a]) std::fprintf(stderr, " %04X:%llu", a, static_cast<unsigned long long>(g_vu1_entry_runs[a]));
+        std::fprintf(stderr, "\n");
+    }
+    if (xgkick_late())
+        std::fprintf(stderr, "[vu1] PS2_XGKICK_LATE: %llu kicks without an end at the XGKICK had one when read again at the program's end, %llu still had none\n",
+                     static_cast<unsigned long long>(g_late_ended), static_cast<unsigned long long>(g_late_still));
     if (!g_runaway_total) return;
     RunawayRow sorted[kRunawayRows];
     std::copy(g_runaway_rows, g_runaway_rows + g_runaway_used, sorted);
@@ -1147,10 +1304,131 @@ void run_entry(int unit, std::uint32_t pc);
 bool g_chaining = false;
 std::int64_t g_chained = -1;
 std::uint64_t g_last_key = 0;
+// (ours, 2026-12-01) The rest of a VU1 program after compiled code handed over part way (see the chain loop in interpret()). Chained compiled
+// stretches each restart fresh at their hand-over, while the interpreter, once started, runs on to the end carrying everything under way:
+// Deadlocked's floor holes came from such a chain (0x0010 -> 0x05B8 -> ...); every stretch alone, followed by the interpreter, was right
+// (a check of that kind found nothing while trusting at once brought the holes back, test58). So a place is CHECKED its first kContTrust
+// times as it really runs: the WHOLE compiled chain from it to the program's end, dry, against the interpreter from the same state (end
+// state and every packet sent compared); the real run meanwhile is the interpreter's. A place that matched every time then runs its whole
+// chain compiled, exactly as checked (g_chain_compiled); a place that ever differed runs in the interpreter to the end for good.
+// Without this, every hand-over in the interpreter made FFX's battles' VU1 6x slower (2.2 -> 13.4 ms a frame).
+bool g_chain_compiled = false;  // a trusted place started a compiled chain: this program's next hand-overs run compiled too (reset by interpret())
+
+// the compiled chain from pc: compiled stretch after compiled stretch; where no compiled program exists, the interpreter to the end
+void compiled_chain(std::uint32_t pc) {
+    std::int64_t at = pc;
+    for (int hops = 0; at >= 0 && hops < 100000; ++hops) {
+        const ProgramFn f = lookup(static_cast<std::uint32_t>(at));
+        if (!f) {
+            run_fast(1, static_cast<std::uint32_t>(at));
+            return;
+        }
+        std::int64_t escape = -1;
+        g_capture = &escape;
+        g_trace_vu1_pc = static_cast<std::uint32_t>(at);
+        g_vu1_entry = static_cast<std::uint32_t>(at) & 16383u;
+        f(g_vu1, g_vu1_mem);
+        g_capture = nullptr;
+        at = escape;
+    }
+}
+
+void run_continuation(std::uint32_t pc) {
+    const ProgramFn fn = lookup(pc);
+    if (g_chain_compiled || !fn) {  // inside a checked compiled chain (as it was checked), or nothing compiled here
+        if (fn) {
+            ++g_cont_compiled;
+            g_trace_vu1_pc = pc;
+            g_vu1_entry = pc & 16383u;
+            fn(g_vu1, g_vu1_mem);
+        } else {
+            ++g_cont_interpreted;
+            run_fast(1, pc);
+        }
+        return;
+    }
+    const std::uint64_t site = g_entries[(pc & 16383u) >> 3].key ^ (static_cast<std::uint64_t>(pc & 16383u) << 50);
+    ContSite &s = g_cont_sites[site];
+    if (s.bad) {
+        ++g_cont_interpreted;
+        run_fast(1, pc);
+        return;
+    }
+    // PS2_VU_CONT_TRUST=<n>: checks before a place is trusted (default kContTrust; 0 = trusted at once, for tests)
+    static const std::uint32_t trust = [] {
+        const char *v = std::getenv("PS2_VU_CONT_TRUST");
+        return v ? static_cast<std::uint32_t>(std::atoi(v)) : kContTrust;
+    }();
+    // a trusted place is checked again every 256th run (a run checked is the interpreter's), so one that differs only with other data
+    // is still found and drops back to the interpreter
+    if (s.good >= trust && (trust == 0 || (++s.runs & 255u) != 0)) {
+        ++g_cont_compiled;
+        g_chain_compiled = true;
+        g_trace_vu1_pc = pc;
+        g_vu1_entry = pc & 16383u;
+        fn(g_vu1, g_vu1_mem);
+        return;
+    }
+    ++g_cont_checked;
+    static std::uint8_t mem0[16384], memc[16384];
+    static std::vector<std::uint64_t> kicks_c, kicks_i;
+    kicks_c.clear();
+    kicks_i.clear();
+    const Vu0Regs r0 = g_vu1;
+    std::memcpy(mem0, g_vu1_mem, sizeof mem0);
+    g_reference_dry = true;
+    g_kick_hashes = &kicks_c;
+    compiled_chain(pc);
+    const Vu0Regs rc = g_vu1;
+    std::memcpy(memc, g_vu1_mem, sizeof memc);
+    g_vu1 = r0;
+    std::memcpy(g_vu1_mem, mem0, sizeof mem0);
+    g_kick_hashes = &kicks_i;
+    run_fast(1, pc);
+    g_kick_hashes = nullptr;
+    g_reference_dry = false;
+    const bool same = kicks_c == kicks_i && std::memcmp(&rc, &g_vu1, sizeof rc) == 0 && std::memcmp(memc, g_vu1_mem, sizeof memc) == 0;
+    if (same) {
+        ++s.good;
+    } else {
+        s.bad = true;
+        static int told = 0;
+        if (++told <= 20)
+            std::fprintf(stderr, "[vu1] hand-over at 0x%04X (program key %016llX): its compiled chain differs from the interpreter; it runs in the interpreter from now on\n",
+                         pc & 16383u, static_cast<unsigned long long>(g_entries[(pc & 16383u) >> 3].key));
+    }
+    g_vu1 = r0;
+    std::memcpy(g_vu1_mem, mem0, sizeof mem0);
+    run_fast(1, pc);  // the real run: the interpreter's
+}
 
 void interpret(int unit, std::uint32_t pc) {
     if (unit == 1 && g_capture) {
         *g_capture = pc;
+        return;
+    }
+    if (unit == 0 && (pc & 0x1000u)) {
+        // (ours, 2026-11-30) a compiled VU0 program came round its wait loop unchanged (vurecomp_gen.cpp wait_back): park it at the
+        // loop's head exactly as run_reference parks a proven wait loop, without running a step
+        Vu0Regs &r = g_cpu.vu0;
+        g_vu0_park.on = true;
+        g_vu0_park.pc = pc & 4095u;
+        g_vu0_park.npc = (pc + 8u) & 4095u;
+        g_vu0_park.ending = false;
+        g_vu0_park.idle = false;
+        g_vu0_park.at_wait = true;
+        g_vu0_park.proven = true;
+        g_vu0_park.wait_vi = static_cast<std::uint16_t>(pc >> 16);
+        g_vu0_park.entry = g_vu0_running_entry;
+        r.tpc = pc & 4095u;
+        g_vu0_spun = true;
+        // (ours, 2026-11-30 overnight) the set only needs each key once: a hash insert at every one of ~37,000 parks a frame showed in prof26.txt
+        static std::uint64_t last_waiting_key = 0;
+        if (g_vu0_running_key != last_waiting_key || g_vu0_waits.empty()) {
+            g_vu0_waits.insert(g_vu0_running_key);
+            last_waiting_key = g_vu0_running_key;
+        }
+        ++g_vu0_parks;
         return;
     }
     if (unit != 1) {
@@ -1166,9 +1444,20 @@ void interpret(int unit, std::uint32_t pc) {
     // what run_entry and lookup would do for it, without their set-up. Anything else (a new program, a changed code memory, a program
     // that is not compiled) takes the long way.
     static const bool plain = std::getenv("PS2_VU_INTERPRET") == nullptr && std::getenv("PS2_VU_COUNT") == nullptr && std::getenv("PS2_VU_CHECK") == nullptr &&
+                              std::getenv("PS2_VU_INTERPRET_RANGE") == nullptr && std::getenv("PS2_VU_LIST") == nullptr &&
                               std::getenv("PS2_VU_TIME") == nullptr && std::getenv("PS2_TRACE_VU1RUN") == nullptr && jit::mode() == 0;
+    // (ours, 2026-12-01) Where compiled code handed over part way (g_chained: a jump through a register, an instruction it does not compile,
+    // a way out of its region), the rest runs in the INTERPRETER, not in a compiled program that starts at that address: such a program was
+    // compiled as a fresh start (a program the EE starts) and does not carry what is still under way at the hand-over. Deadlocked's floor
+    // holes ("I can see into space", his 22:50 session): VU1 0x0010 jumps to 0x05B8 through a register; the compiled 0x05B8 sent other
+    // packets than the interpreter (PS2_VU_CHECK=all with hand-overs compared) and the floor near the camera was lost; continued in the
+    // interpreter the picture is byte-identical to a fully interpreted run. PS2_VU_CHAIN_COMPILED=1: as before (measuring only).
+    static const bool chain_interp = !(std::getenv("PS2_VU_CHAIN_COMPILED") && *std::getenv("PS2_VU_CHAIN_COMPILED") == '1');
+    bool continuing = false;
     for (;;) {
-        if (plain && !live::ready()) {
+        if (continuing && chain_interp) {
+            run_continuation(pc);
+        } else if (plain && !live::ready()) {
             const EntryCache &e = g_entries[(pc & 16383u) >> 3];
             if (e.generation == g_generation[1] && e.function) {
                 g_trace_vu1_pc = pc;
@@ -1183,8 +1472,10 @@ void interpret(int unit, std::uint32_t pc) {
         if (g_chained < 0) break;
         pc = static_cast<std::uint32_t>(g_chained);
         g_chained = -1;
+        continuing = true;
     }
     g_chaining = false;
+    g_chain_compiled = false;  // the program has ended: its next start decides afresh (run_continuation)
 }
 
 // PS2_VU_TIME=1: the time stamp counter ticks spent in each compiled vector program, printed when the runner ends (a headless
@@ -1253,6 +1544,21 @@ void run_entry(int unit, std::uint32_t pc) {
     // differential checks and diagnosing newly recorded programs.
     static const bool interpret_only = std::getenv("PS2_VU_INTERPRET") != nullptr;
     static const bool count = std::getenv("PS2_VU_COUNT") != nullptr;
+    // (ours, 2026-12-01) bisecting (Deadlocked's floor holes: gone with every VU1 program interpreted, while each compared call matches):
+    // PS2_VU_INTERPRET_RANGE=lo-hi (hex entry addresses) interprets only the programs entered there; PS2_VU_LIST=1 prints at the end
+    // every entry that ran and how often.
+    static const std::pair<std::uint32_t, std::uint32_t> range = [] {
+        unsigned lo = 1, hi = 0;
+        if (const char *r = std::getenv("PS2_VU_INTERPRET_RANGE")) std::sscanf(r, "%x-%x", &lo, &hi);
+        return std::pair<std::uint32_t, std::uint32_t>{lo, hi};
+    }();
+    static const bool list = std::getenv("PS2_VU_LIST") != nullptr;
+    if (unit == 1 && list) ++g_vu1_entry_runs[pc & 16383u];
+    const bool in_range = unit == 1 && (pc & 16383u) >= range.first && (pc & 16383u) <= range.second;
+    if (in_range) {
+        run_fast(unit, pc);
+        return;
+    }
     static std::uint64_t compiled = 0, interpreted = 0;
     static std::unordered_map<std::uint32_t, std::uint64_t> misses;
     if (unit == 1 && !interpret_only) {
@@ -1265,7 +1571,9 @@ void run_entry(int unit, std::uint32_t pc) {
             static std::uint64_t sampled = 0;
             static const bool check_vs_interpreter = std::getenv("PS2_VU_CHECK") != nullptr;
             static bool checking = false;
-            if (check_vs_interpreter && !checking && ++sampled % 64 == 0) {
+            // (ours, 2026-12-01) PS2_VU_CHECK=all: every call (Deadlocked's floor holes come from a few calls a frame, which one in 64 misses)
+            static const bool check_all = std::getenv("PS2_VU_CHECK") && std::string(std::getenv("PS2_VU_CHECK")) == "all";
+            if (check_vs_interpreter && !checking && (check_all || ++sampled % 64 == 0)) {
                 // The interpreter is the reference: run the compiled function
                 // and, from the same state, the interpreter, and report the
                 // first registers or memory they disagree on.
@@ -1275,9 +1583,37 @@ void run_entry(int unit, std::uint32_t pc) {
                 std::memcpy(before_mem, g_vu1_mem, sizeof before_mem);
                 std::int64_t escape = -1;
                 const std::uint64_t key = program_key_moved(g_vu1_code, reachable(g_vu1_code, 16383u, pc & 16383u), pc & 16383u, 16383u);
+                static std::vector<std::uint64_t> kicks_compiled, kicks_interp;
+                static std::uint64_t kick_mismatches = 0;
+                kicks_compiled.clear();
+                kicks_interp.clear();
+                g_kick_hashes = &kicks_compiled;
                 g_capture = &escape;
                 fn(g_vu1, g_vu1_mem);
                 g_capture = nullptr;
+                // (ours, 2026-12-01) a call whose compiled code hands over to the interpreter part way (escape): the state at the hand-over is
+                // kept for the real run below, and the rest is run here dry (its packets hashed) so the WHOLE call is compared too. Before,
+                // such calls were not compared at all (Deadlocked's floor holes: VU1 entry 0x0010, 0 mismatches among the compared calls).
+                const Vu0Regs at_escape = g_vu1;
+                static std::uint8_t escape_mem[16384];
+                if (escape >= 0) {
+                    std::memcpy(escape_mem, g_vu1_mem, sizeof escape_mem);
+                    // the way the real run goes on: the chain runs the entry at the hand-over (run_entry: a compiled program that starts there,
+                    // else the interpreter), and whatever that hands over in turn
+                    checking = true;
+                    g_reference_dry = true;
+                    const std::int64_t outer_chained = g_chained;
+                    g_chained = -1;
+                    for (std::int64_t next = escape; next >= 0;) {
+                        run_entry(1, static_cast<std::uint32_t>(next));
+                        next = g_chained;
+                        g_chained = -1;
+                    }
+                    g_chained = outer_chained;
+                    g_reference_dry = false;
+                    checking = false;
+                }
+                g_kick_hashes = nullptr;
                 const Vu0Regs after = g_vu1;
                 std::memcpy(run_mem, g_vu1_mem, sizeof run_mem);
                 g_vu1 = before;
@@ -1286,10 +1622,20 @@ void run_entry(int unit, std::uint32_t pc) {
                 // would only queue the entry while a chain is running.
                 checking = true;
                 g_reference_dry = true;
+                g_kick_hashes = &kicks_interp;
                 run_fast(1, pc);
+                g_kick_hashes = nullptr;
                 g_reference_dry = false;
                 checking = false;
-                if (escape < 0 && (std::memcmp(&after, &g_vu1, sizeof after) != 0 || std::memcmp(run_mem, g_vu1_mem, sizeof run_mem) != 0)) {
+                if (kicks_compiled != kicks_interp && ++kick_mismatches <= 30) {
+                    std::size_t k = 0;
+                    while (k < kicks_compiled.size() && k < kicks_interp.size() && kicks_compiled[k] == kicks_interp[k]) ++k;
+                    std::fprintf(stderr, "[vu-check] key %016llX entry %04X call %llu%s: the packets differ (compiled %zu kicks, interpreter %zu; the first different is kick %zu)\n",
+                                 static_cast<unsigned long long>(key), pc & 16383u, static_cast<unsigned long long>(checked),
+                                 escape >= 0 ? (" (handed to the interpreter at " + std::to_string(escape) + ")").c_str() : "",
+                                 kicks_compiled.size(), kicks_interp.size(), k);
+                }
+                if (std::memcmp(&after, &g_vu1, sizeof after) != 0 || std::memcmp(run_mem, g_vu1_mem, sizeof run_mem) != 0) {
                     if (++mismatches <= 20) {
                         int vf = -1;
                         for (int i = 0; i < 32 && vf < 0; ++i)
@@ -1299,8 +1645,8 @@ void run_entry(int unit, std::uint32_t pc) {
                             if (after.vi[i] != g_vu1.vi[i]) vi = i;
                         std::uint32_t word = ~0u;
                         for (int i = 0; i < 16384 && word == ~0u; ++i) word = run_mem[i] ^ g_vu1_mem[i] ? i : ~0u;
-                        std::fprintf(stderr, "[vu-check] key %016llX entry %04X call %llu: vf%d vi%d q/p/i/r %d flags %d mem %d\n", static_cast<unsigned long long>(key),
-                                     pc & 16383u, static_cast<unsigned long long>(checked), vf, vi,
+                        std::fprintf(stderr, "[vu-check] key %016llX entry %04X call %llu escape %lld: vf%d vi%d q/p/i/r %d flags %d mem %d\n", static_cast<unsigned long long>(key),
+                                     pc & 16383u, static_cast<unsigned long long>(checked), static_cast<long long>(escape), vf, vi,
                                      after.q != g_vu1.q || after.p != g_vu1.p || after.i != g_vu1.i || after.r != g_vu1.r,
                                      after.mac != g_vu1.mac || after.status != g_vu1.status || after.clip != g_vu1.clip, word == ~0u ? -1 : static_cast<int>(word));
                     }
@@ -1308,9 +1654,14 @@ void run_entry(int unit, std::uint32_t pc) {
                 ++checked;
                 if (checked == 1 || checked % 100 == 0)
                     std::fprintf(stderr, "[vu-check-summary] sampled %llu calls, %llu mismatches\n", static_cast<unsigned long long>(checked), static_cast<unsigned long long>(mismatches));
-                g_vu1 = after;
-                std::memcpy(g_vu1_mem, run_mem, sizeof g_vu1_mem);
-                if (escape >= 0) interpret(1, static_cast<std::uint32_t>(escape));
+                if (escape >= 0) {  // the real run goes on from the hand-over, as without the check
+                    g_vu1 = at_escape;
+                    std::memcpy(g_vu1_mem, escape_mem, sizeof g_vu1_mem);
+                    interpret(1, static_cast<std::uint32_t>(escape));
+                } else {
+                    g_vu1 = after;
+                    std::memcpy(g_vu1_mem, run_mem, sizeof g_vu1_mem);
+                }
                 return;
             }
             static const bool timed = std::getenv("PS2_VU_TIME") != nullptr;
@@ -1500,9 +1851,14 @@ void run_fast(int n, std::uint32_t address) {
 }
 
 void run(int n, std::uint32_t address) {
+    lag::Scope lag_scope(n == 0 ? lag::kVu0 : lag::kVu1);
+    if (n == 0) lag::count(2);
     if (n == 0) {
         static const bool report = [] {
             if (std::getenv("PS2_VU0_STATS") || std::getenv("PS2_VU0_VERIFY")) std::atexit([] {
+                std::fprintf(stderr, "[vu0] interpreter: %llu starts (%llu steps), %llu slices of a parked program (%llu steps)\n",
+                             static_cast<unsigned long long>(g_vu0_stat_starts), static_cast<unsigned long long>(g_vu0_stat_start_steps),
+                             static_cast<unsigned long long>(g_vu0_stat_resumes), static_cast<unsigned long long>(g_vu0_stat_resume_steps));
                 std::fprintf(stderr, "[vu0] compiled %llu interpreted %llu checked %llu mismatches %llu\n",
                     static_cast<unsigned long long>(g_vu0_compiled), static_cast<unsigned long long>(g_vu0_interpreted),
                     static_cast<unsigned long long>(g_vu0_checked), static_cast<unsigned long long>(g_vu0_mismatches));
@@ -1510,7 +1866,14 @@ void run(int n, std::uint32_t address) {
             return true;
         }();
         (void)report;
-        const bool compiled = run_compiled_vu0(address);
+        // (ours) an entry whose program waits for the EE runs in the interpreter, which can park it; compiled code would spin its budget
+        const std::uint64_t key = vu0_key(address);
+        g_vu0_running_key = key;
+        g_vu0_running_entry = address;
+        // (ours, 2026-11-30) PS2_VU0_PARK_COMPILED=1: compiled programs with wait heads park themselves (they hand the wait loop to the
+        // interpreter), so a program that waits may run compiled from its first start; off: only programs seen to end, as before
+        static const bool park_compiled = std::getenv("PS2_VU0_PARK_COMPILED") != nullptr;
+        const bool compiled = (park_compiled || (g_vu0_ends.count(key) && !g_vu0_waits.count(key))) && run_compiled_vu0(address);
         if (compiled) ++g_vu0_compiled; else ++g_vu0_interpreted;
         static const bool stats = std::getenv("PS2_VU0_STATS") != nullptr;
         if (stats && (g_vu0_compiled + g_vu0_interpreted) % 1000000 == 0)
@@ -1518,11 +1881,63 @@ void run(int n, std::uint32_t address) {
         if (compiled) return;
     }
     static const bool exact = std::getenv("PS2_VU_EXACT") != nullptr;
-    if (n == 1 && !exact) { interpret(n, address); return; }
+    if (n == 1 && !exact) {
+        interpret(n, address);
+        g_flush_why = "program end";
+        flush_pending_kick();  // (PS2_XGKICK_LATE) a packet that had no end at its XGKICK, read again now that the program has ended
+        return;
+    }
     run_reference(n, address);
+    if (n == 1) g_flush_why = "program end", flush_pending_kick();
 }
 
-void run_reference(int n, std::uint32_t address) {
+// (ours, 2026-11-30) A wait loop known from its code: starting at `start` (pc = start, npc = start + 8), the pairs that follow are only
+// NOPs and branches on vi registers (no BAL/JR/JALR, no I bit, no E bit, nothing in an upper slot), and with the vi registers as they
+// are now the way through them comes back to `start`. Such a loop can change nothing but the time, so it is parked at once instead of
+// spinning until the 16-step window sees nothing change. Deadlocked's VU0 program 0x0000 has six of them ("ibeq vi1, vi0, out; nop;
+// b back; nop"); in Dreadzone Station ~17,000 wake-ups a frame spent 16-32 of their ~45 interpreted steps spinning there.
+// `reads`: the vi registers its branches read (what the EE must change to wake it, vu0_slice).
+bool wait_cycle(const std::uint8_t *code, std::uint32_t mask, std::uint32_t start, const std::uint16_t *vi, std::uint16_t &reads) {
+    std::uint32_t pc = start, npc = (start + 8u) & mask;
+    bool in_slot = false;
+    reads = 0;
+    for (int step = 0; step < 16; ++step) {
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, code + pc, 4);
+        std::memcpy(&hi, code + pc + 4, 4);
+        if (hi != 0x000002FFu) return false;  // an upper NOP with no flag bits
+        const std::uint32_t current = pc;
+        pc = npc;
+        npc = (npc + 8u) & mask;
+        const bool slot = in_slot;
+        in_slot = false;
+        if (lo != 0x8000033Cu) {  // not a lower NOP: only a branch that reads vi
+            const std::uint32_t op = lo >> 25;
+            const unsigned is = (lo >> 11) & 15u, it = (lo >> 16) & 15u;
+            const std::int32_t imm11 = static_cast<std::int32_t>(lo << 21) >> 21;
+            const std::uint32_t target = (current + 8u + static_cast<std::uint32_t>(imm11) * 8u) & mask;
+            bool taken;
+            switch (op) {
+            case 0x20: taken = true; break;
+            case 0x28: taken = vi[is] == vi[it]; reads |= static_cast<std::uint16_t>(1u << is | 1u << it); break;
+            case 0x29: taken = vi[is] != vi[it]; reads |= static_cast<std::uint16_t>(1u << is | 1u << it); break;
+            case 0x2C: taken = static_cast<std::int16_t>(vi[is]) < 0; reads |= static_cast<std::uint16_t>(1u << is); break;
+            case 0x2D: taken = static_cast<std::int16_t>(vi[is]) > 0; reads |= static_cast<std::uint16_t>(1u << is); break;
+            case 0x2E: taken = static_cast<std::int16_t>(vi[is]) <= 0; reads |= static_cast<std::uint16_t>(1u << is); break;
+            case 0x2F: taken = static_cast<std::int16_t>(vi[is]) >= 0; reads |= static_cast<std::uint16_t>(1u << is); break;
+            default: return false;
+            }
+            if (slot) return false;  // a branch in a branch's delay slot: not the simple kind
+            if (taken) npc = target;
+            in_slot = true;
+        }
+        if (pc == start && npc == ((start + 8u) & mask) && !in_slot) return true;
+    }
+    return false;
+}
+
+void run_reference(int n, std::uint32_t address, std::uint32_t budget, bool resume) {
+    if (n == 0 && !resume) g_vu0_park.on = false;  // a new program replaces a parked one
     Unit u = unit_of(n);
     Vu0Regs &r = *u.regs;
     if (g_scan[n]) scan_flags(n, u.code, u.code_mask + 1);
@@ -1543,12 +1958,55 @@ void run_reference(int n, std::uint32_t address) {
     Decoded *cache = g_decoded[n];
     std::uint32_t pc = address & u.code_mask, npc = (pc + 8u) & u.code_mask;
     bool ending = false;
+    if (n == 0 && resume) {
+        pc = g_vu0_park.pc;
+        npc = g_vu0_park.npc;
+        ending = g_vu0_park.ending;
+    }
     BranchView view;
-    for (std::uint32_t steps = 0; steps < 1'000'000; ++steps) {
+    if (n == 0) ++(resume ? g_vu0_stat_resumes : g_vu0_stat_starts);
+    // (ours) the pair run last was a NOP pair: the branch about to run reads the vi registers as they are (no BranchView delay), so
+    // wait_cycle can tell a wait loop from the code. A resume at a wait loop's start counts as one (nothing has run since the park).
+    bool prev_nop = n == 0 && resume && g_vu0_park.at_wait;
+    bool at_wait = false;
+    for (std::uint32_t steps = 0; steps < budget; ++steps) {
+        if (n == 0) ++(resume ? g_vu0_stat_resume_steps : g_vu0_stat_start_steps);
         if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
+        if (prev_nop && !ending && npc == ((pc + 8u) & u.code_mask)) {
+            std::uint16_t reads = 0;
+            if (wait_cycle(u.code, u.code_mask, pc, r.vi, reads)) {
+                g_vu0_spun = true;
+                g_vu0_park.wait_vi = reads;
+                at_wait = true;
+                break;
+            }
+        }
+        // (ours, 2026-11-30) VU0 waiting for the EE: 256 steps that changed no register and no data memory are a wait loop; park it at once
+        // instead of spinning the whole budget (Deadlocked starts its waiting program at 0x0000 hundreds of times a second: a million
+        // steps each made it run at one frame a second).
+        // 64 steps (was 256): the profile of Deadlocked's first level had 70 % of the time in the VU0 interpreter, much of it spinning
+        // before the park; a wait loop is a few instructions, real work changes a register within a few dozen.
+        // (ours) PS2_VU0_EXACT=1: the 256-step window the park started with (2026-11-30 regression hunt: every speedup switchable)
+        static const std::uint32_t spin_mask = std::getenv("PS2_VU0_EXACT") ? 0xFFu : 0x0Fu;
+        if (n == 0 && !(steps & spin_mask)) {  // 16 steps (ours; 32 gave 34.7 fps, 64 23.4): half of the parked program's slices was this check's window
+            if (steps) {
+                Vu0Regs now = r;
+                now.tpc = g_vu0_spin.tpc;
+                if (!g_vu_stored && same_vu0_regs(now, g_vu0_spin)) {
+                    g_vu0_spun = true;  // parked because it waits, not because the slice ran out
+                    g_vu0_park.wait_vi = g_vu0_window_vi;
+                    break;
+                }
+            }
+            g_vu0_spin = r;
+            g_vu_stored = false;
+            g_vu0_window_vi = 0;
+        }
         std::uint32_t lo, hi;
         std::memcpy(&lo, u.code + pc, 4);
         std::memcpy(&hi, u.code + pc + 4, 4);
+        // (ours) the integer registers the program's branches read in this 64-step window: what a wait loop waits on (vu0_slice)
+        if (n == 0 && !(hi & 0x80000000u) && ((lo >> 25) & 0x78u) == 0x28u) g_vu0_window_vi |= static_cast<std::uint16_t>((1u << ((lo >> 16) & 15u)) | (1u << ((lo >> 11) & 15u)));
         const std::uint32_t current = pc;
         pc = npc;
         npc = (npc + 8u) & u.code_mask;
@@ -1596,10 +2054,32 @@ void run_reference(int n, std::uint32_t address) {
             if (log_calls && n == 0) log_state("vu0ret");
             pipe.flush_q(r);
             r.tpc = pc;
+            if (n == 0) {
+                g_vu0_park.on = false;
+                if (!resume) g_vu0_ends.insert(g_vu0_running_key);
+            }
             return;
         }
         if (hi & 0x40000000u) ending = true;
+        prev_nop = n == 0 && hi == 0x000002FFu && lo == 0x8000033Cu;
     }
+    if (n == 0) {  // (ours) parked: it runs on in slices at the EE's next moves to and from VU0 (vu0_slice)
+        g_vu0_park.on = true;
+        g_vu0_park.pc = pc;
+        g_vu0_park.npc = npc;
+        g_vu0_park.ending = ending;
+        g_vu0_park.idle = false;
+        g_vu0_park.at_wait = at_wait;
+        g_vu0_park.proven = at_wait;
+        if (!resume) g_vu0_park.entry = g_vu0_running_entry;   // (ours) the program that parked: its compiled function resumes it
+        pipe.flush_q(r);
+        r.tpc = pc;
+        if (resume) return;
+        g_vu0_waits.insert(g_vu0_running_key);
+        if (++g_vu0_parks == 1 || g_vu0_parks % 100000 == 0)
+            std::fprintf(stderr, "[vu0] program at 0x%04X waits for the EE: parked, it runs on alongside the EE (%llu times)\n", address,
+                         static_cast<unsigned long long>(g_vu0_parks));
+    } else
     std::fprintf(stderr, "[vu%d] program at 0x%04X did not end\n", n, address);
     if (std::getenv("PS2_VU_TRACE_STUCK")) {  // where a program that never ends is stuck
         std::fprintf(stderr, "[vu%d] stuck at pc 0x%04X, vi:", n, pc);
@@ -1614,6 +2094,115 @@ void run_reference(int n, std::uint32_t address) {
         }
         std::fprintf(stderr, "\n");
     }
+}
+
+}
+
+namespace ps2::vu {
+
+// (ours, 2026-11-30) see Vu0Park. The slice is long enough for a program to do one piece of work between two EE moves and short enough
+// that an EE polling loop stays quick; a program that only spins (nothing changed in the slice, nothing changed by the EE since) is not
+// run again until something changes, so a parked program costs the many other COP2 moves of a frame a comparison each.
+bool vu0_parked() { return g_vu0_park.on; }
+
+void vu0_slice() {
+    if (!g_vu0_park.on) return;
+    Vu0Regs &r = g_cpu.vu0;
+    // Idle and the EE changed none of VU0's registers since: skip, but look again every 64th move in case the EE woke it through VU0's data
+    // memory only (comparing the 4 KiB at every move cost 10 % of a level frame). (ours, 2026-11-30)
+    // Only the integer registers count: a wait loop branches on vi (Deadlocked's "ibeq vi1, vi0"), while the EE changes vf all the time
+    // with macro instructions between its handshakes; comparing all registers woke the spinning program at nearly every move: 52 million
+    // slices (4.3 billion steps) in 1,400 frames of Dreadzone Station, 80 % of the frame. (ours, 2026-11-30)
+    // (ours, 2026-11-30, his "I can see through walls" in Dreadzone Station: the regression hunt) EXACT: a skip is allowed only when
+    // nothing the program can read has changed. Before, only vi was compared, and memory never: a program parked by the unchanged-window
+    // test (not a wait loop proven from its code) that waits on its data memory or on vf (fmand from a vf the EE wrote) slept on for up to
+    // 4,096 moves while the EE went on with stale results. Now: any VU0 memory handed out since (g_vu0_mem_touched) wakes it; a proven wait
+    // loop compares the vi its branches read; any other park compares every register. PS2_VU0_EXACT=1: never skip (the reference).
+    static std::uint32_t skipped = 0;
+    static const bool exact = std::getenv("PS2_VU0_EXACT") != nullptr;
+    bool same_vi = !g_vu0_mem_touched;
+    if (same_vi && g_vu0_park.proven) {
+        // (ours, 2026-11-30 overnight) only the watched registers' bits are visited: a 15-step loop at every EE<->VU0 move was most of
+        // vu0_slice in prof24.txt. No mask: all fifteen, as before.
+        const std::uint32_t mask = (g_vu0_park.wait_vi & 0xFFFEu) ? (g_vu0_park.wait_vi & 0xFFFEu) : 0xFFFEu;  // vi0 is always 0
+        for (std::uint32_t m = mask; m && same_vi; m &= m - 1) {
+            const int i = std::countr_zero(m);
+            same_vi = r.vi[i] == g_vu0_park.seen.vi[i];
+        }
+    } else if (same_vi) {
+        Vu0Regs now = r;
+        now.tpc = g_vu0_park.seen.tpc;
+        same_vi = same_vu0_regs(now, g_vu0_park.seen);
+    }
+    if (!exact && g_vu0_park.idle && same_vi && (++skipped & 4095u)) return;  // every 4096th move looks anyway (was 64th: 12,000 needless slices a frame)
+    // (ours, 2026-11-30 overnight) the lag scope only from here: the skip test above runs at every EE<->VU0 move and is EE-side work
+    // (two clock reads per skipped move were a good part of lag::enter/leave's 9 % in prof23/24.txt)
+    lag::Scope lag_scope(lag::kVu0);
+    g_vu0_mem_touched = false;
+    Vu0Regs before = r;
+    g_vu_stored = false;
+    g_vu0_spun = false;
+    lag::count(1);
+    // (ours, 2026-11-30) parked at a wait head of a compiled program (PS2_VU0_PARK_COMPILED=1): it resumes COMPILED there and runs
+    // until it ends or comes round its wait loop again (then the interpreter parks it at the head). The ~950,000 interpreted steps a
+    // frame of Deadlocked's main VU0 program after each wake-up were 30 ms of a gameplay frame. Not a wait head of that function
+    // (vu0_resume_refused) or no compiled function: the interpreter's slice, as before.
+    static const bool park_compiled = std::getenv("PS2_VU0_PARK_COMPILED") != nullptr;
+    bool done = false;
+    // PS2_VU0_STATS: wake-ups by park pc: [0] not proven (parked by the unchanged-window test), [1] compiled, [2] interpreter
+    static std::uint64_t wake_stats[512][3];
+    static const bool wake_report = [] {
+        if (std::getenv("PS2_VU0_STATS")) std::atexit([] {
+            for (int i = 0; i < 512; ++i)
+                if (wake_stats[i][0] + wake_stats[i][1] + wake_stats[i][2])
+                    std::fprintf(stderr, "[vu0] wake-ups at pc %04X: %llu not proven, %llu compiled, %llu interpreted\n", i * 8,
+                                 static_cast<unsigned long long>(wake_stats[i][0]), static_cast<unsigned long long>(wake_stats[i][1]),
+                                 static_cast<unsigned long long>(wake_stats[i][2]));
+        });
+        return true;
+    }();
+    (void)wake_report;
+    const std::uint32_t wake_pc = (g_vu0_park.pc & 4095u) >> 3;
+    if (!g_vu0_park.proven) ++wake_stats[wake_pc][0];
+    if (park_compiled && g_vu0_park.proven) {
+        // Which compiled function has this wait head: the parked program's own, else any compiled program whose code reaches it (the same
+        // VU0 code memory, so the same instructions; lookup_vu0 checks each against memory). Deadlocked parks in program 0x0C88, which
+        // is not compiled: it returns ("jr vi15") into the main program 0x0000's wait loop. The answer is kept per head (0xFFFF: none).
+        static std::uint16_t head_entry[512];
+        static bool head_init = false;
+        if (!head_init) { std::fill(std::begin(head_entry), std::end(head_entry), static_cast<std::uint16_t>(0xFFFEu)); head_init = true; }
+        const std::uint32_t head = g_vu0_park.pc & 4095u;
+        const auto try_entry = [&](std::uint32_t entry) {
+            const ProgramFn fn = lookup_vu0(entry);
+            if (!fn) return false;
+            g_vu0_resume = head;
+            g_vu0_resume_was_refused = false;
+            g_vu0_park.on = false;   // a refused resume changes nothing else (the function returns at once)
+            const std::uint32_t parked_entry = g_vu0_park.entry;
+            g_vu0_running_entry = parked_entry;
+            g_vu0_running_key = g_vu0_entries[(parked_entry & 4095u) >> 3].key;
+            fn(r, g_vu0_mem);
+            g_vu0_resume = 0xFFFFFFFFu;
+            if (!g_vu0_resume_was_refused) return true;
+            g_vu0_park.on = true;
+            return false;
+        };
+        std::uint16_t &known = head_entry[head >> 3];
+        if (known != 0xFFFFu && known != 0xFFFEu) done = try_entry(known);
+        if (!done && known != 0xFFFFu) {
+            if (try_entry(g_vu0_park.entry)) { done = true; known = static_cast<std::uint16_t>(g_vu0_park.entry & 4095u); }
+            for (std::uint32_t e = 0; !done && e < 4096u; e += 8)
+                if (e != (g_vu0_park.entry & 4095u) && g_vu0_entries[e >> 3].function && try_entry(e)) { done = true; known = static_cast<std::uint16_t>(e); }
+            if (!done) known = 0xFFFFu;
+        }
+    }
+    if (g_vu0_park.proven || done) ++wake_stats[wake_pc][done ? 1 : 2];
+    if (!done) run_reference(0, g_vu0_park.pc, 4096u, true);
+    if (!g_vu0_park.on) return;
+    before.tpc = r.tpc;  // where in its loop the slice stopped is not a change
+    // Idle when the slice ended in the wait loop (64 steps that changed nothing), whatever work came before it in the slice. (ours)
+    g_vu0_park.idle = g_vu0_spun;
+    g_vu0_park.seen = r;
 }
 
 }
@@ -1657,6 +2246,13 @@ void state(ps2::state::Stream &s) {
     s.bytes(g_vu0_mem, sizeof g_vu0_mem);
     s.bytes(g_vu1_code, sizeof g_vu1_code);
     s.bytes(g_vu1_mem, sizeof g_vu1_mem);
+    // (ours, 2026-11-30) a parked VU0 program (see Vu0Park) is part of the machine: without it a loaded state's EE polls forever
+    s.tag("vu0park");
+    s.pod(g_vu0_park.on);
+    s.pod(g_vu0_park.ending);
+    s.pod(g_vu0_park.pc);
+    s.pod(g_vu0_park.npc);
+    if (s.loading()) g_vu0_park.idle = false;
     if (s.loading()) {
         code_changed(0);
         code_changed(1);

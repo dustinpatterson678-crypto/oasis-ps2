@@ -1564,6 +1564,18 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let t2 = vertex_tex(p, 2u);
             var t = weighted4(t0, t1, t2, w0, w1, w2);
             t.w = bary1(t0.w, t1.w, t2.w, w1, w2);
+            // (ours, 2026-11-30 overnight) Upscaled, a triangle POINT-reading a picture the GS drew (gpu.cpp marks it upscaled_source)
+            // takes its texture coordinates at the console pixel's corner, where the chip samples, for every sample of that pixel; each
+            // sample then reads its own sub-sample of that texel (fetch with k). So each pixel reads the texel the console reads, at full
+            // detail. Read at each sample's own position instead, texture coordinates a fraction of a pixel off the screen position made
+            // some samples of a pixel read the neighbour texel: Deadlocked's shadows (an alpha mask drawn from the frame itself, STQ ~0.6 px
+            // off) came out as a dot grid at 4x (faint at 2x, none at 1x); and read on the finer grid, samples near a mask triangle's edge
+            // read the neighbour triangle's fresh mask, thin seam lines. Filtered reads keep sample_upscaled; sprites keep their own snap.
+            if (SCALE > 1u && upscaled_source && !has(s, F_BILINEAR)) {
+                let cw2 = 1.0 - ce0 - ce1;
+                t = weighted4(t0, t1, t2, ce0, ce1, cw2);
+                t.w = bary1(t0.w, t1.w, t2.w, ce1, cw2);
+            }
             at = Attr(c.x, c.y, c.z, c.w, t.x, t.y, t.z, t.w, tz);
         }
         case 1u {

@@ -31,7 +31,7 @@ inline T sat_sub(T a, T b) {
 }
 
 #define PS2_LANES(name, field, count, expr) \
-    inline void name(Reg128 &d, const Reg128 &s, const Reg128 &t) { \
+    inline void name##_ref(Reg128 &d, const Reg128 &s, const Reg128 &t) { \
         Reg128 r; \
         for (int i = 0; i < count; ++i) r.field[i] = (expr); \
         d = r; \
@@ -85,6 +85,86 @@ PS2_LANES(pcpyld, d, 2, i ? s.d[0] : t.d[0])
 PS2_LANES(pcpyud, d, 2, i ? t.d[1] : s.d[1])
 
 #undef PS2_LANES
+
+// (ours, 2026-11-30 overnight) THE LANE OPERATIONS ON SSE: each is one or two vector instructions (adds, compares, unpacks, packs) with the
+// same bits as its per-lane reference above (name##_ref, kept: tests/mmi_lanes_check.cpp compares every one on random and edge inputs).
+// The per-lane loops did not vectorize (the selects), and wrote the result byte by byte before a 16-byte read: in Dreadzone Station one
+// 16 KiB block of level code full of PPACB/PEXT*/PADD* (image 003A0000, unit 0x67) was 58 % of all game-code time (prof-th29.txt).
+// The few without a single instruction (32-bit saturating adds) stay on the reference.
+#if defined(__SSE4_1__)
+}  // namespace ps2::mmi
+#include <smmintrin.h>
+namespace ps2::mmi {
+namespace lanes {
+inline __m128i ld(const Reg128 &r) { return _mm_load_si128(reinterpret_cast<const __m128i *>(&r)); }
+inline void st(Reg128 &r, __m128i v) { _mm_store_si128(reinterpret_cast<__m128i *>(&r), v); }
+}  // namespace lanes
+#define PS2_FAST(name, expr) \
+    inline void name(Reg128 &d, const Reg128 &s_, const Reg128 &t_) { \
+        const __m128i s = lanes::ld(s_), t = lanes::ld(t_); \
+        lanes::st(d, (expr)); \
+    }
+#define PS2_REF(name) \
+    inline void name(Reg128 &d, const Reg128 &s, const Reg128 &t) { name##_ref(d, s, t); }
+PS2_FAST(paddw, _mm_add_epi32(s, t))
+PS2_FAST(psubw, _mm_sub_epi32(s, t))
+PS2_FAST(paddh, _mm_add_epi16(s, t))
+PS2_FAST(psubh, _mm_sub_epi16(s, t))
+PS2_FAST(paddb, _mm_add_epi8(s, t))
+PS2_FAST(psubb, _mm_sub_epi8(s, t))
+PS2_REF(paddsw)
+PS2_REF(psubsw)
+PS2_FAST(paddsh, _mm_adds_epi16(s, t))
+PS2_FAST(psubsh, _mm_subs_epi16(s, t))
+PS2_FAST(paddsb, _mm_adds_epi8(s, t))
+PS2_FAST(psubsb, _mm_subs_epi8(s, t))
+PS2_REF(padduw)
+PS2_REF(psubuw)
+PS2_FAST(padduh, _mm_adds_epu16(s, t))
+PS2_FAST(psubuh, _mm_subs_epu16(s, t))
+PS2_FAST(paddub, _mm_adds_epu8(s, t))
+PS2_FAST(psubub, _mm_subs_epu8(s, t))
+PS2_FAST(pcgtw, _mm_cmpgt_epi32(s, t))
+PS2_FAST(pcgth, _mm_cmpgt_epi16(s, t))
+PS2_FAST(pcgtb, _mm_cmpgt_epi8(s, t))
+PS2_FAST(pceqw, _mm_cmpeq_epi32(s, t))
+PS2_FAST(pceqh, _mm_cmpeq_epi16(s, t))
+PS2_FAST(pceqb, _mm_cmpeq_epi8(s, t))
+PS2_FAST(pmaxw, _mm_max_epi32(s, t))
+PS2_FAST(pminw, _mm_min_epi32(s, t))
+PS2_FAST(pmaxh, _mm_max_epi16(s, t))
+PS2_FAST(pminh, _mm_min_epi16(s, t))
+PS2_FAST(padsbh, _mm_blend_epi16(_mm_sub_epi16(s, t), _mm_add_epi16(s, t), 0xF0))
+PS2_FAST(pand, _mm_and_si128(s, t))
+PS2_FAST(por, _mm_or_si128(s, t))
+PS2_FAST(pxor, _mm_xor_si128(s, t))
+PS2_FAST(pnor, _mm_xor_si128(_mm_or_si128(s, t), _mm_set1_epi32(-1)))
+PS2_FAST(pextlw, _mm_unpacklo_epi32(t, s))
+PS2_FAST(pextuw, _mm_unpackhi_epi32(t, s))
+PS2_FAST(pextlh, _mm_unpacklo_epi16(t, s))
+PS2_FAST(pextuh, _mm_unpackhi_epi16(t, s))
+PS2_FAST(pextlb, _mm_unpacklo_epi8(t, s))
+PS2_FAST(pextub, _mm_unpackhi_epi8(t, s))
+PS2_FAST(ppacw, _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(t), _mm_castsi128_ps(s), _MM_SHUFFLE(2, 0, 2, 0))))
+PS2_FAST(ppach, _mm_packus_epi32(_mm_and_si128(t, _mm_set1_epi32(0xFFFF)), _mm_and_si128(s, _mm_set1_epi32(0xFFFF))))
+PS2_FAST(ppacb, _mm_packus_epi16(_mm_and_si128(t, _mm_set1_epi16(0xFF)), _mm_and_si128(s, _mm_set1_epi16(0xFF))))
+PS2_FAST(pinth, _mm_unpacklo_epi16(t, _mm_unpackhi_epi64(s, s)))
+PS2_FAST(pinteh, _mm_blend_epi16(t, _mm_slli_epi32(s, 16), 0xAA))
+PS2_FAST(pcpyld, _mm_unpacklo_epi64(t, s))
+PS2_FAST(pcpyud, _mm_unpackhi_epi64(s, t))
+#undef PS2_FAST
+#undef PS2_REF
+#else
+#define PS2_REF(name) \
+    inline void name(Reg128 &d, const Reg128 &s, const Reg128 &t) { name##_ref(d, s, t); }
+PS2_REF(paddw) PS2_REF(psubw) PS2_REF(paddh) PS2_REF(psubh) PS2_REF(paddb) PS2_REF(psubb) PS2_REF(paddsw) PS2_REF(psubsw)
+PS2_REF(paddsh) PS2_REF(psubsh) PS2_REF(paddsb) PS2_REF(psubsb) PS2_REF(padduw) PS2_REF(psubuw) PS2_REF(padduh) PS2_REF(psubuh)
+PS2_REF(paddub) PS2_REF(psubub) PS2_REF(pcgtw) PS2_REF(pcgth) PS2_REF(pcgtb) PS2_REF(pceqw) PS2_REF(pceqh) PS2_REF(pceqb)
+PS2_REF(pmaxw) PS2_REF(pminw) PS2_REF(pmaxh) PS2_REF(pminh) PS2_REF(padsbh) PS2_REF(pand) PS2_REF(por) PS2_REF(pxor) PS2_REF(pnor)
+PS2_REF(pextlw) PS2_REF(pextuw) PS2_REF(pextlh) PS2_REF(pextuh) PS2_REF(pextlb) PS2_REF(pextub) PS2_REF(ppacw) PS2_REF(ppach)
+PS2_REF(ppacb) PS2_REF(pinth) PS2_REF(pinteh) PS2_REF(pcpyld) PS2_REF(pcpyud)
+#undef PS2_REF
+#endif
 
 #define PS2_UNARY(name, field, count, expr) \
     inline void name(Reg128 &d, const Reg128 &t) { \

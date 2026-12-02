@@ -1,5 +1,7 @@
 #include "quickmenu.hpp"
 
+#include "ps2/video.hpp"
+
 #include <algorithm>
 #include <cstring>
 
@@ -107,11 +109,26 @@ constexpr const char *kFont[95] = {
     "..... ..... .#... #.#.# ...#. ..... ..... .....",  // ~
 };
 
-constexpr int kEntries = 10;
-constexpr Command kCommands[kEntries] = {Command::resume,   Command::save,       Command::load, Command::look,        Command::scale,
-                                         Command::sharp_2d, Command::fullscreen, Command::keys, Command::change_keys, Command::quit};
-// the program's key for the same thing, shown dim at the right end of the entry
-constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "F11", "", "", ""};
+// (ours, 2026-12-01, his word: settings only in the game's own menus) when the game's own menu has the settings rows
+// (ps2::game_menu_settings(): Deadlocked's Game Settings, Reignited session), the settings entries (look, resolution, 2D filter, full
+// screen, show keys) leave this menu; what stays has no row in the game yet. Without those rows (no hook list) the menu keeps all ten,
+// so no setting is ever out of reach. The whole menu goes behind PS2_DEV_MENU=1 (window.cpp dev_menu) once the rest has rows too.
+constexpr int kMaxEntries = 10;
+constexpr Command kAllCommands[kMaxEntries] = {Command::resume,   Command::save,       Command::load, Command::look,        Command::scale,
+                                              Command::sharp_2d, Command::fullscreen, Command::keys, Command::change_keys, Command::quit};
+constexpr const char *kAllKeys[kMaxEntries] = {"F1", "F5", "F8", "F2", "", "", "F11", "", "", ""};  // the program's key for each, shown dim
+constexpr Command kGameCommands[5] = {Command::resume, Command::save, Command::load, Command::change_keys, Command::quit};
+constexpr const char *kGameKeys[5] = {"F1", "F5", "F8", "", ""};
+// the entries shown, chosen when the menu opens (choose_entries)
+int kEntries = kMaxEntries;
+const Command *kCommands = kAllCommands;
+const char *const *kKeys = kAllKeys;
+void choose_entries() {
+    const bool game = ps2::game_menu_settings();
+    kEntries = game ? 5 : kMaxEntries;
+    kCommands = game ? kGameCommands : kAllCommands;
+    kKeys = game ? kGameKeys : kAllKeys;
+}
 constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
 constexpr int kKeysPageChars = 58;
 
@@ -187,6 +204,7 @@ bool Menu::back() {
 }
 
 void Menu::open() {
+    choose_entries();
     open_ = true;
     quit_armed_ = false;
     page_ = Page::main;
@@ -332,7 +350,7 @@ void Menu::draw(int window_width, int window_height, const Values &values, Pictu
         return;
     }
     static const std::string kTitleText = "Quick menu - the game waits", kHint = "Enter / Cross: OK     F1 / Esc / Circle: back";
-    std::string lines[kEntries];
+    std::string lines[kMaxEntries];
     std::size_t chars = std::max(kTitleText.size(), kHint.size());
     for (int i = 0; i < kEntries; ++i) {
         lines[i] = entry_text(i, values, quit_armed_);

@@ -301,6 +301,7 @@ LiveResult generate_live(const LiveRequest &request, const std::filesystem::path
         CodegenOptions options;
         options.output = ps2::os::utf8(out_dir);
         options.live_stamp = request.stamp;
+        options.hooks.insert(request.hooks.begin(), request.hooks.end());
         options.quiet = true;
         const auto coding = std::chrono::steady_clock::now();
         generate(translations, options);

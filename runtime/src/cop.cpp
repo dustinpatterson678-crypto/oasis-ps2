@@ -115,8 +115,9 @@ std::uint32_t cfc2(Cpu &c, std::uint32_t reg) {
     case 24: return g_vi24;
     case 26: return v.tpc >> 3;
     case 27: return v.cmsar0;
-    // Neither unit is ever busy: a microprogram runs to its end inside the instruction that starts it.
-    case 29: return 0;
+    // A microprogram runs to its end inside the instruction that starts it, except a VU0 program that waits for the EE (parked, see
+    // vu_micro.cpp): VBS0 (bit 0) stays up while it is (ours, 2026-11-30).
+    case 29: return vu::vu0_parked() ? 1u : 0u;
     case 31:  // VU1's own register, which the vector unit thread writes
         drain_vu_thread();
         return vu::regs(1).cmsar0;
@@ -144,8 +145,9 @@ void ctc2(Cpu &c, std::uint32_t reg, std::uint32_t value) {
     }
 }
 
-bool vu0_busy(Cpu &) { return false; }
-void vu0_wait(Cpu &) {}
+bool vu0_busy(Cpu &) { return vu::vu0_parked(); }
+// (ours, 2026-11-30) Called at every EE<->VU0 move (recomp/codegen.cpp): a parked VU0 program runs on for a slice (vu_micro.cpp).
+void vu0_wait(Cpu &) { vu::vu0_slice(); }
 std::uint8_t *vu0_data() { return g_vu0_mem; }
 
 bool cpcond0(Cpu &) { return dmac::cpcond0(); }

@@ -52,6 +52,9 @@ void breakpoint(Cpu &c, std::uint32_t pc);
 void trap(Cpu &c, std::uint32_t pc);
 void stop(Cpu &c, std::uint32_t pc, const char *what);
 void probe(Cpu &c, std::uint32_t pc);
+// (ours, 2026-11-30) A host hook at a function entry (games\<game>\hooks.txt lists the addresses; ps2/hooks.hpp registers callbacks).
+// True: the hook did the function's work and set c.pc to the return address, so the generated code returns.
+bool hook_entry(Cpu &c, std::uint32_t pc, std::uint32_t depth);
 
 std::uint32_t mfc0(Cpu &c, std::uint32_t reg, std::uint32_t sel);
 void mtc0(Cpu &c, std::uint32_t reg, std::uint32_t value);
