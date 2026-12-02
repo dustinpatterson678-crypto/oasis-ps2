@@ -34,6 +34,7 @@ builds the game on your PC. Never ask for or share disc images.
 More games come when they play without lag or bugs.
 
 ## Modding
+- **Advanced guide** for programmers and modders: [docs/ADVANCED.md](docs/ADVANCED.md): the whole method, hooks, mods folder, graphics, measuring, and Direct Scene.
 - **Replacing files:** put a file in `games\<name>\mods\<path on the disc>` and the game reads it instead of the disc's
   file. Your disc image is never changed.
 - **Code:** the game hooks live in `runtime/include/ps2/hooks.hpp`, and the graphics passes in `runtime/src/gs/gpu/`
