@@ -1,0 +1,53 @@
+name: Bug report
+description: Something wrong in a port or in THE OASiS (Minecraft). Never attach game files, disc images or saves.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping. Please describe what happened. **Do not attach or link game files, disc images, BIOS, saves or anything taken from a game disc.** Screenshots of the problem are welcome.
+  - type: dropdown
+    id: game
+    attributes:
+      label: Game
+      options: [Final Fantasy X, Kingdom Hearts, Ratchet - Deadlocked, Harry Potter - Prisoner of Azkaban, Other PS2 game, THE OASiS / Minecraft side]
+    validations: { required: true }
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where were you playing?
+      options: [The PC port on its own, Inside Minecraft (THE OASiS), Both]
+    validations: { required: true }
+  - type: input
+    id: place
+    attributes:
+      label: Where in the game
+      description: Area, chapter, boss or menu (e.g. "Zanarkand highway, first battle").
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      description: Step by step, as far as you know. Weird tricks and speedrun skips count; we want to know.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind of problem
+      options: [Crash, Freeze or soft-lock, Graphics, Sound, Slow / lag, Controls, Menus / settings, Other]
+  - type: input
+    id: pc
+    attributes:
+      label: Your PC
+      description: CPU, graphics card, RAM, Windows version.
+  - type: input
+    id: version
+    attributes:
+      label: Build / version
+      description: The version shown in the game window title or the download you used.
